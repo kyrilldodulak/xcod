@@ -404,14 +404,17 @@ class Window(QWidget):
         return True
 
     def _on_event(self, src: str, kind: str, text: str):
-        if kind == "partial":
+        if kind in ("partial", "pause"):
             if self._check_reading(text):
                 self.partial.setText("… (читаєш відповідь)")
                 return
             self.partial.setText("… " + text)
             words = len(text.split())
-            if (self.auto.isChecked() and self.early.isChecked() and words >= 5
-                    and words - self.spec_words >= 4 and self.spec_count < 3):
+            # після справжньої паузи фраза зі знаком питання, найімовірніше, вже повне питання: відповідаємо одразу
+            asked = (kind == "pause" and text.rstrip().endswith("?") and words >= 3
+                     and not _same(text, self.spec_text))
+            grew = kind == "partial" and words >= 5 and words - self.spec_words >= 4 and self.spec_count < 3
+            if self.auto.isChecked() and self.early.isChecked() and (asked or grew):
                 self.spec_text, self.spec_words = text, words
                 self.spec_count += 1
                 with self.lock:
@@ -433,7 +436,7 @@ class Window(QWidget):
         self._append_transcript(html.escape(text))
         if not self.auto.isChecked():
             return
-        if spec and _norm(spec) == _norm(text):
+        if spec and _same(spec, text):
             with self.lock:
                 self.pending.clear()  # рання відповідь уже була саме на цей текст
             return
@@ -480,6 +483,11 @@ class Window(QWidget):
               if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
                             f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>{tr}')
+        if cut:  # довга відповідь: тримати в полі зору місце, де читаєш
+            cur = self.answer.textCursor()
+            cur.setPosition(min(len(self.cur_q) + 1 + cut, len(self.answer.toPlainText())))
+            self.answer.setTextCursor(cur)
+            self.answer.ensureCursorVisible()
 
     def _render_history(self):
         sb = self.history.verticalScrollBar()
@@ -552,6 +560,16 @@ def _section(text: str) -> QLabel:
     lab = QLabel(text)
     lab.setObjectName("section")
     return lab
+
+
+def _same(a: str, b: str) -> bool:
+    """Той самий текст з точністю до розділових знаків і одного слова розбіжності.
+    Два й більше нових слів ("...навіщо там?" -> "...навіщо там змінні у?") це вже інше питання."""
+    if not a or not b:
+        return False
+    from collections import Counter
+    wa, wb = Counter(_norm(a).split()), Counter(_norm(b).split())
+    return sum((wb - wa).values()) <= 1 and sum((wa - wb).values()) <= 1
 
 
 def _norm(t: str) -> str:

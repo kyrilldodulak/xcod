@@ -63,7 +63,10 @@ def make_vad():
 
 
 class Segmenter:
-    """Блоки звуку одного джерела -> події partial/final з текстом."""
+    """Блоки звуку одного джерела -> події з текстом:
+    partial (людина ще говорить), pause (коротка пауза, можливо кінець питання), final (фраза закінчилась).
+    Детектор мовлення і розпізнавання працюють у різних потоках: детектор не чекає на whisper,
+    тож кінець фрази видно вчасно, а розпізнавання бере лише найсвіжіший стан."""
 
     def __init__(self, label, asr, on_event, on_level, on_status):
         self.label, self.asr = label, asr
@@ -75,22 +78,63 @@ class Segmenter:
         self.end_sec = 0.45
         self.partials = True
         self.partial_every = 1.0
+        self.pause_partial_sec = 0.25
+        self.jobs: list[tuple[str, np.ndarray]] = []
+        self.jobs_cv = threading.Condition()
+        self.busy = False
 
     def start(self):
+        if self.running:
+            return
         self.running = True
-        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._vad_loop, daemon=True).start()
+        threading.Thread(target=self._asr_loop, daemon=True).start()
 
     def stop(self):
         self.running = False
+        with self.jobs_cv:
+            self.jobs.clear()
+            self.jobs_cv.notify_all()
 
     def push(self, block: np.ndarray):
         self.q.put(block)
 
-    def _loop(self):
+    def _post(self, kind: str, audio: np.ndarray):
+        with self.jobs_cv:
+            # проміжні завдання застарівають, щойно з'являється новіше: лишаємо тільки кінцеві
+            self.jobs = [j for j in self.jobs if j[0] == "final"]
+            self.jobs.append((kind, audio))
+            self.jobs_cv.notify()
+
+    def _idle(self) -> bool:
+        with self.jobs_cv:
+            return not self.busy and not self.jobs
+
+    def _asr_loop(self):
+        while self.running:
+            with self.jobs_cv:
+                while self.running and not self.jobs:
+                    self.jobs_cv.wait(0.5)
+                if not self.running:
+                    return
+                kind, audio = self.jobs.pop(0)
+                self.busy = True
+            try:
+                t0 = time.time()
+                text = self.asr.transcribe(audio)
+                if kind == "final":
+                    self.on_status(f"слухаю (розпізнавання {time.time() - t0:.1f} с, VAD: {self.vad_name})")
+                if text:
+                    self.on_event(self.label, kind, text)
+            finally:
+                with self.jobs_cv:
+                    self.busy = False
+
+    def _vad_loop(self):
         bps = SR / BLOCK
         pre: list[np.ndarray] = []
         speech: list[np.ndarray] = []
-        in_speech, silent, loud_run, last_partial = False, 0, 0, 0.0
+        in_speech, silent, loud_run, last_partial, pause_done = False, 0, 0, 0.0, False
         buf = np.zeros(0, dtype=np.float32)
         while self.running:
             try:
@@ -106,28 +150,27 @@ class Segmenter:
                     pre = (pre + [b])[-10:]
                     loud_run = loud_run + 1 if p > self.start_thr else 0
                     if loud_run >= 2:  # 64 мс мовлення поспіль, щоб не стріляти на клацання
-                        in_speech, speech, silent, last_partial = True, pre[:], 0, 0.0
+                        in_speech, speech, silent, last_partial, pause_done = True, pre[:], 0, 0.0, False
                     continue
                 speech.append(b)
-                silent = silent + 1 if p < self.end_thr else 0
+                if p < self.end_thr:
+                    silent += 1
+                else:
+                    silent, pause_done = 0, False
                 dur = len(speech) / bps
                 if silent > bps * self.end_sec or dur > 25:
                     audio = np.concatenate(speech)
                     in_speech, speech, loud_run = False, [], 0
                     self.vad.reset()
-                    if len(audio) < SR * 0.4:
-                        continue
-                    t0 = time.time()
-                    text = self.asr.transcribe(audio)
-                    self.on_status(f"слухаю (розпізнавання {time.time() - t0:.1f} с, VAD: {self.vad_name})")
-                    if text:
-                        self.on_event(self.label, "final", text)
-                elif (self.partials and dur >= 1.5 and dur - last_partial >= self.partial_every
-                      and self.q.qsize() < 4):  # не відставати від живого звуку
-                    last_partial = dur
-                    text = self.asr.transcribe(np.concatenate(speech))
-                    if text:
-                        self.on_event(self.label, "partial", text)
+                    if len(audio) >= SR * 0.4:
+                        self._post("final", audio)
+                elif self.partials and dur >= 1.0:
+                    if silent >= bps * self.pause_partial_sec and not pause_done:
+                        pause_done = True  # коротка пауза: можливо, питання вже закінчилось
+                        self._post("pause", np.concatenate(speech))
+                    elif dur >= 1.5 and dur - last_partial >= self.partial_every and self._idle():
+                        last_partial = dur
+                        self._post("partial", np.concatenate(speech))
 
 
 class MicSource:
