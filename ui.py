@@ -1,0 +1,532 @@
+"""Вікно програми."""
+
+import datetime as dt
+import html
+import subprocess
+import threading
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PyQt6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QSplitter, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+import config
+import context as ctx
+import reading
+from asr import LANGUAGES, WHISPER_MODELS, Whisper
+from audio import MicSource, Segmenter, input_devices
+from llm import CLI_MODELS, SITUATIONS, ApiAnswerer, CliAnswerer, Events, build_system
+
+BIG_CONTEXT = 150_000  # токенів: більше вже помітно повільніше і їсть ліміт
+
+STYLE = """
+QWidget { font-family: "Helvetica Neue"; font-size: 13px; color: #1d1d1f; }
+Window, QDialog { background: #f5f5f7; }
+QTextEdit, QLineEdit, QTreeWidget { background: #ffffff; border: 1px solid #e1e1e6; border-radius: 10px; padding: 6px; }
+QLineEdit:focus, QTextEdit:focus { border: 1px solid #0a84ff; }
+QPushButton { background: #ffffff; border: 1px solid #d2d2d7; border-radius: 8px; padding: 5px 12px; }
+QPushButton:hover { background: #ececf0; }
+QPushButton#primary { background: #0a84ff; color: white; border: none; font-weight: 600; padding: 6px 16px; }
+QPushButton#primary:hover { background: #0070e0; }
+QPushButton#primary[listening="true"] { background: #ff453a; }
+QLabel#section { color: #6e6e73; font-size: 11px; font-weight: 600; margin-top: 4px; }
+QLabel#muted { color: #6e6e73; font-size: 12px; }
+QTextEdit#answer { font-size: 19px; padding: 12px; border: 1px solid #d0e3ff; }
+QSplitter::handle { background: transparent; height: 8px; }
+"""
+
+
+class Bus(QObject):
+    event = pyqtSignal(str, str, str)   # джерело, partial/final, текст
+    level = pyqtSignal(str, float)
+    status = pyqtSignal(str)
+    answer_start = pyqtSignal(str)
+    answer_delta = pyqtSignal(str)
+    answer_done = pyqtSignal(str, str)
+    limits = pyqtSignal(dict)
+
+
+# ---------------------------------------------------------------- вибір контекстів
+class ContextDialog(QDialog):
+    def __init__(self, parent, settings: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Xcod · контексти")
+        self.setStyleSheet(STYLE)
+        self.resize(640, 480)
+        self.settings = settings
+        self.external = list(settings["external_folders"])
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel("Галочками вибери папки й файли, які модель бачитиме. Менше контексту = швидше і менше ліміту."))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Папка / файл", "≈ токенів"])
+        self.tree.setColumnWidth(0, 470)
+        self.tree.itemChanged.connect(self._update_total)
+        v.addWidget(self.tree, 1)
+        self.total = QLabel()
+        v.addWidget(self.total)
+        row = QHBoxLayout()
+        add = QPushButton("Додати папку…"); add.clicked.connect(self._add)
+        rem = QPushButton("Прибрати додану"); rem.clicked.connect(self._remove)
+        opn = QPushButton("Відкрити context/ у Finder")
+        opn.clicked.connect(lambda: subprocess.run(["open", str(config.CONTEXT_DIR)]))
+        for b in (add, rem, opn):
+            row.addWidget(b)
+        v.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.selected = set(settings["contexts"])
+        self.excluded = set(settings["excluded_files"])
+        self._populate()
+
+    def _populate(self):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for f in ctx.list_folders(self.external):
+            top = QTreeWidgetItem([("📁 " if not f.external else "🔗 ") + f.name, ""])
+            top.setData(0, Qt.ItemDataRole.UserRole, ("folder", f.key))
+            top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+            for p in f.files:
+                tok = ctx.est_tokens(len(ctx.read_file(p)))
+                it = QTreeWidgetItem([str(p.relative_to(f.path)), f"{tok:,}".replace(",", " ")])
+                it.setData(0, Qt.ItemDataRole.UserRole, ("file", str(p), tok))
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                on = f.key in self.selected and str(p) not in self.excluded
+                it.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+                top.addChild(it)
+            if not f.files:
+                top.setCheckState(0, Qt.CheckState.Checked if f.key in self.selected else Qt.CheckState.Unchecked)
+            self.tree.addTopLevelItem(top)
+            top.setExpanded(f.key in self.selected)
+        self.tree.blockSignals(False)
+        self._update_total()
+
+    def _update_total(self, *_):
+        tok = files = 0
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            sub = 0
+            for j in range(top.childCount()):
+                c = top.child(j)
+                if c.checkState(0) == Qt.CheckState.Checked:
+                    sub += c.data(0, Qt.ItemDataRole.UserRole)[2]
+                    files += 1
+            top.setText(1, f"{sub:,}".replace(",", " ") if sub else "")
+            tok += sub
+        warn = "  ⚠ великий контекст: відповіді повільніші, ліміт іде швидше" if tok > BIG_CONTEXT else ""
+        self.total.setText(f"Вибрано файлів: {files}, ≈ {tok:,} токенів на кожен запит (з кешу){warn}".replace(",", " "))
+
+    def _add(self):
+        d = QFileDialog.getExistingDirectory(self, "Папка з контекстом", str(Path.home()))
+        if d and d not in self.external:
+            self._collect()
+            self.external.append(d)
+            self.selected.add(d)
+            self._populate()
+
+    def _remove(self):
+        it = self.tree.currentItem()
+        while it and it.parent():
+            it = it.parent()
+        if it:
+            key = it.data(0, Qt.ItemDataRole.UserRole)[1]
+            if key in self.external:
+                self._collect()
+                self.external.remove(key)
+                self.selected.discard(key)
+                self._populate()
+
+    def _collect(self):
+        sel, exc = set(), set()
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            key = top.data(0, Qt.ItemDataRole.UserRole)[1]
+            if top.checkState(0) != Qt.CheckState.Unchecked:
+                sel.add(key)
+                for j in range(top.childCount()):
+                    c = top.child(j)
+                    if c.checkState(0) != Qt.CheckState.Checked:
+                        exc.add(c.data(0, Qt.ItemDataRole.UserRole)[1])
+        self.selected, self.excluded = sel, exc
+
+    def result_settings(self):
+        self._collect()
+        return sorted(self.selected), sorted(self.excluded), self.external
+
+
+# ---------------------------------------------------------------- головне вікно
+class Window(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.s = config.load_settings()
+        self.bus = Bus()
+        self.lines: list[str] = []            # уся почута розмова (без нашого читання)
+        self.pending: list[str] = []          # почуте, на що ще не відповідали
+        self.lock = threading.Lock()
+        self.past: list[tuple[str, str]] = []  # (питання, відповідь) для історії
+        self.cur_q, self.cur_a, self.read_upto = "", "", -1
+        self.spec_text, self.spec_words, self.spec_count = "", 0, 0
+        self.limits_info: dict = {}
+
+        self.asr = Whisper()
+        self.asr.key = self.s["whisper"] if self.s["whisper"] in WHISPER_MODELS else "turbo"
+        self.asr.language = self.s["language"]
+        self.asr.use_vocab = self.s["vocab"]
+        ev = Events(self.bus.answer_start.emit, self.bus.answer_delta.emit, self.bus.answer_done.emit,
+                    self.bus.status.emit, self.bus.limits.emit)
+        import os
+        self.answerer = ApiAnswerer(ev) if os.environ.get("ANTHROPIC_API_KEY") else CliAnswerer(ev)
+        self.seg = Segmenter("mic", self.asr, self.bus.event.emit, self.bus.level.emit, self.bus.status.emit)
+        self.seg.partials = self.s["early"]
+        self.mic = MicSource(self.seg)
+        self.listening = False
+
+        self._build()
+        self.bus.event.connect(self._on_event)
+        self.bus.level.connect(lambda _src, p: self.level.setText("●" if p > 0.5 else "○"))
+        self.bus.status.connect(self.status.setText)
+        self.bus.answer_start.connect(self._answer_start)
+        self.bus.answer_delta.connect(self._answer_delta)
+        self.bus.answer_done.connect(self._answer_done)
+        self.bus.limits.connect(self._show_limits)
+        self._apply_context()
+        threading.Thread(target=self._warmup, daemon=True).start()
+
+    # ---------- побудова інтерфейсу
+    def _combo(self, items: dict, current, on_change):
+        c = QComboBox()
+        for key, title in items.items():
+            c.addItem(title, key)
+        i = c.findData(current)
+        c.setCurrentIndex(max(i, 0))
+        c.currentIndexChanged.connect(lambda _: on_change(c.currentData()))
+        return c
+
+    def _check(self, title, key, tip=""):
+        b = QCheckBox(title)
+        b.setChecked(bool(self.s[key]))
+        b.setToolTip(tip)
+        b.toggled.connect(lambda on: self._set(key, on))
+        return b
+
+    def _build(self):
+        self.setWindowTitle("Xcod")
+        self.setObjectName("Window")
+        self.setStyleSheet(STYLE)
+        self.resize(640, 760)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.s["on_top"])
+        v = QVBoxLayout(self)
+
+        r1 = QHBoxLayout()
+        self.ctx_btn = QPushButton("Контексти…")
+        self.ctx_btn.clicked.connect(self._choose_contexts)
+        self.device = QComboBox()
+        for name, idx in input_devices():
+            self.device.addItem(name, idx)
+        if self.s["device"] is not None:
+            self.device.setCurrentIndex(max(self.device.findText(self.s["device"]), 0))
+        self.device.currentTextChanged.connect(lambda t: self._set("device", t))
+        self.situation = self._combo({k: v[0] for k, v in SITUATIONS.items()}, self.s.get("situation", "general"),
+                                     lambda k: (self._set("situation", k), self._apply_context()))
+        for w in (self.ctx_btn, self.device, self.situation):
+            r1.addWidget(w)
+        v.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.model = self._combo({k: v[0] for k, v in CLI_MODELS.items()}, self.s["model"],
+                                 lambda k: (self._set("model", k), self.answerer.configure(model=k)))
+        self.quality = self._combo({"low": "швидко", "medium": "ретельніше"}, self.s["quality"],
+                                   lambda k: (self._set("quality", k), self.answerer.configure(effort=k)))
+        self.lang = self._combo(LANGUAGES, self.s["language"],
+                                lambda k: (self._set("language", k), setattr(self.asr, "language", k)))
+        self.wmodel = self._combo({k: v[0] for k, v in WHISPER_MODELS.items()}, self.asr.key, self._set_whisper)
+        for w in (self.model, self.quality, self.lang, self.wmodel):
+            r2.addWidget(w)
+        v.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
+        ans = QPushButton("Відповісти (⌘↩)"); ans.clicked.connect(self._send_input)
+        clr = QPushButton("Очистити"); clr.clicked.connect(self._clear)
+        self.auto = self._check("авто", "auto", "Відповідати самому, щойно фраза закінчилась")
+        self.early = self._check("раніше", "early", "Відповідати ще поки питання звучить (більше запитів)")
+        self.early.toggled.connect(lambda on: setattr(self.seg, "partials", on))
+        self.vocab = self._check("словник", "vocab", "Підказувати whisper терміни з контексту (PuLP, ResNet...)")
+        self.vocab.toggled.connect(lambda on: setattr(self.asr, "use_vocab", on))
+        self.top = self._check("поверх", "on_top")
+        self.top.toggled.connect(self._set_on_top)
+        self.level = QLabel("○")
+        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, self.level):
+            r3.addWidget(w)
+        v.addLayout(r3)
+
+        self.transcript = QTextEdit(readOnly=True)
+        self.transcript.setMaximumHeight(110)
+        self.transcript.setFont(QFont("Menlo", 11))
+        self.partial = QLabel()
+        self.partial.setStyleSheet("color:#888")
+        self.partial.setWordWrap(True)
+        v.addWidget(_section("ЧУЮ")); v.addWidget(self.transcript); v.addWidget(self.partial)
+
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Допиши питання чи уточнення і натисни Enter (порожній Enter = відповісти на почуте)")
+        self.input.returnPressed.connect(self._send_input)
+        v.addWidget(self.input)
+
+        self.answer = QTextEdit(readOnly=True)
+        self.answer.setObjectName("answer")
+        self.history = QTextEdit(readOnly=True)
+        self.history.setFont(QFont("Helvetica Neue", 13))
+        self.history.setPlaceholderText("Тут будуть попередні відповіді, найновіші зверху")
+        top, bottom = QWidget(), QWidget()
+        tl, bl = QVBoxLayout(top), QVBoxLayout(bottom)
+        tl.setContentsMargins(0, 0, 0, 0); bl.setContentsMargins(0, 0, 0, 0)
+        tl.addWidget(_section("ВІДПОВІДЬ ЗАРАЗ  ·  прочитане сіріє")); tl.addWidget(self.answer)
+        bl.addWidget(_section("ПОПЕРЕДНІ")); bl.addWidget(self.history)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(top); split.addWidget(bottom)
+        split.setSizes([400, 200])
+        v.addWidget(split, 1)
+
+        self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True)
+        self.limit_label = QLabel("Ліміт: з'явиться після першої відповіді")
+        self.status = QLabel("завантажую розпізнавання...")
+        for w in (self.ctx_label, self.limit_label, self.status):
+            w.setObjectName("muted")
+            v.addWidget(w)
+
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._clear)
+
+    def _restyle_btn(self):
+        self.btn.setProperty("listening", "true" if self.listening else "false")
+        self.btn.style().unpolish(self.btn); self.btn.style().polish(self.btn)
+
+    # ---------- налаштування
+    def _set(self, key, value):
+        self.s[key] = value
+        config.save_settings(self.s)
+
+    def _set_on_top(self, on):
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.show()
+
+    def _set_whisper(self, key):
+        self._set("whisper", key)
+        self.asr.key = key
+        self.status.setText("завантажую розпізнавання...")
+        threading.Thread(target=self._warmup, daemon=True).start()
+
+    def _warmup(self):
+        try:
+            self.asr.warmup()
+            self.bus.status.emit("готово, натисни ▶ Слухати")
+        except Exception as e:  # noqa: BLE001
+            self.bus.status.emit(f"розпізнавання не завантажилось: {e}")
+
+    # ---------- контексти
+    def _choose_contexts(self):
+        d = ContextDialog(self, self.s)
+        if d.exec():
+            sel, exc, ext = d.result_settings()
+            self.s.update(contexts=sel, excluded_files=exc, external_folders=ext)
+            config.save_settings(self.s)
+            self._apply_context()
+
+    def _apply_context(self):
+        folders = ctx.list_folders(self.s["external_folders"])
+        keys = {f.key for f in folders}
+        selected = set(self.s["contexts"]) & keys
+        text, n_files, tok = ctx.build_context(folders, selected, set(self.s["excluded_files"]))
+        self.asr.terms = ctx.extract_terms(text)
+        names = [f.path.name for f in folders if f.key in selected]
+        self.ctx_btn.setText(f"Контексти… ({len(names)})")
+        if names:
+            warn = " ⚠ великий" if tok > BIG_CONTEXT else ""
+            self.ctx_label.setText(f"Контекст: {', '.join(names)}, файлів {n_files}, ≈{tok:,} ток.{warn}".replace(",", " ")
+                                   + (f" · словник: {len(self.asr.terms)} термінів" if self.asr.terms else ""))
+        else:
+            self.ctx_label.setText("Контекст не вибрано: відповіді лише з загальних знань (кнопка «Контексти…»)")
+        self.answerer.configure(model=self.s["model"], effort=self.s["quality"],
+                                system=build_system(text, self.s.get("situation", "general")))
+
+    # ---------- слухання
+    def _toggle(self):
+        if self.listening:
+            self.mic.stop()
+            self.listening = False
+            self.btn.setText("▶ Слухати")
+            self._restyle_btn()
+            self.status.setText("пауза")
+            return
+        try:
+            self.mic.start(self.device.currentData())
+        except Exception as e:  # noqa: BLE001
+            self.status.setText(f"мікрофон не відкрився: {e}")
+            return
+        self.listening = True
+        self.btn.setText("■ Стоп")
+        self._restyle_btn()
+        self.status.setText("слухаю")
+
+    def _clear(self):
+        with self.lock:
+            self.lines.clear(); self.pending.clear()
+        self.past.clear()
+        self.cur_q, self.cur_a, self.read_upto = "", "", -1
+        self.transcript.clear(); self.answer.clear(); self.history.clear(); self.partial.clear()
+        threading.Thread(target=self.answerer.restart, daemon=True).start()
+
+    def _answers_for_reading(self) -> list[str]:
+        return [self.cur_a] + [a for _, a in self.past[-3:][::-1]]
+
+    def _check_reading(self, text: str) -> bool:
+        hit = reading.detect(text, self._answers_for_reading(), self.read_upto)
+        if hit is None:
+            return False
+        k, upto = hit
+        if k == 0 and upto > self.read_upto:
+            self.read_upto = upto
+            self._render_answer()
+        return True
+
+    def _on_event(self, src: str, kind: str, text: str):
+        if kind == "partial":
+            if self._check_reading(text):
+                self.partial.setText("… (читаєш відповідь)")
+                return
+            self.partial.setText("… " + text)
+            words = len(text.split())
+            if (self.auto.isChecked() and self.early.isChecked() and words >= 5
+                    and words - self.spec_words >= 4 and self.spec_count < 3):
+                self.spec_text, self.spec_words = text, words
+                self.spec_count += 1
+                with self.lock:
+                    prev = " ".join(self.pending)
+                self.status.setText("думаю (питання ще звучить)...")
+                self.answerer.ask((prev + " " + text).strip(), partial=True, history=self._history())
+            return
+
+        # кінець фрази
+        self.partial.clear()
+        spec = self.spec_text
+        self.spec_text, self.spec_words, self.spec_count = "", 0, 0
+        if self._check_reading(text):
+            self._append_transcript(f'<span style="color:#aaa">(читаю) {html.escape(text)}</span>')
+            return
+        with self.lock:
+            self.lines.append(text)
+            self.pending.append(text)
+        self._append_transcript(html.escape(text))
+        if not self.auto.isChecked():
+            return
+        if spec and _norm(spec) == _norm(text):
+            with self.lock:
+                self.pending.clear()  # рання відповідь уже була саме на цей текст
+            return
+        if len(text.split()) < 3 and "?" not in text:
+            return  # "так", "угу", "добре": не витрачаємо запит
+        self._fire(False)
+
+    def _history(self) -> str:
+        with self.lock:
+            return "\n".join(self.lines[-20:])
+
+    def _send_input(self):
+        extra = self.input.text().strip()
+        self.input.clear()
+        self._fire(True, extra)
+
+    def _fire(self, force: bool, extra: str = ""):
+        with self.lock:
+            if self.pending:
+                latest = " ".join(self.pending)
+                self.pending.clear()
+            elif force and self.lines and not extra:
+                latest = self.lines[-1]
+            elif extra:
+                latest = ""
+            else:
+                return
+            history = "\n".join(self.lines[-20:])
+        self.status.setText("думаю...")
+        self.answerer.ask(latest, force=force, extra=extra, history=history)
+
+    # ---------- відповіді
+    def _append_transcript(self, html_text: str):
+        self.transcript.append(html_text)
+        self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _render_answer(self):
+        spans = reading.word_spans(self.cur_a)
+        cut = spans[self.read_upto][1] if 0 <= self.read_upto < len(spans) else 0
+        read = html.escape(self.cur_a[:cut]).replace("\n", "<br>")
+        rest = html.escape(self.cur_a[cut:]).replace("\n", "<br>")
+        self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
+                            f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>')
+
+    def _render_history(self):
+        sb = self.history.verticalScrollBar()
+        pos = sb.value()
+        blocks = [f'<p style="color:#888;font-size:11px;margin:10px 0 2px 0">#{i} · {html.escape(q)}</p>'
+                  f'<p style="margin:0">{html.escape(a).replace(chr(10), "<br>")}</p>'
+                  for i, (q, a) in reversed(list(enumerate(self.past, 1)))]
+        self.history.setHtml("<hr>".join(blocks))
+        sb.setValue(pos)
+
+    def _answer_start(self, question: str):
+        if self.cur_a.strip():
+            self.past.append((self.cur_q, self.cur_a.strip()))
+            self._render_history()
+        self.cur_q, self.cur_a, self.read_upto = question, "", -1
+        self._render_answer()
+
+    def _answer_delta(self, text: str):
+        self.cur_a += text
+        self._render_answer()
+
+    def _answer_done(self, question: str, answer: str):
+        try:
+            config.LOG_DIR.mkdir(exist_ok=True)
+            f = config.LOG_DIR / f"{dt.date.today().isoformat()}.md"
+            with f.open("a") as fh:
+                fh.write(f"### {dt.datetime.now():%H:%M:%S} · {question}\n\n{answer.strip()}\n\n")
+        except OSError:
+            pass
+
+    def _show_limits(self, info: dict):
+        self.limits_info.update(info)
+        parts, worst = [], 0.0
+        for key, title in (("five_hour", "5 год"), ("seven_day", "тиждень")):
+            if key in self.limits_info:
+                u, reset = self.limits_info[key]
+                worst = max(worst, u)
+                when = ""
+                if reset:
+                    t = dt.datetime.fromtimestamp(int(reset))
+                    when = f" (до {t:%H:%M})" if key == "five_hour" else f" (до {t:%d.%m})"
+                parts.append(f"{title}: {u * 100:.0f}%{when}")
+        color = "#c0392b" if worst >= 0.9 else "#d68910" if worst >= 0.7 else "#555"
+        self.limit_label.setStyleSheet(f"color:{color}")
+        self.limit_label.setText("Ліміт підписки · " + " · ".join(parts))
+
+    def closeEvent(self, e):
+        try:
+            self.mic.stop()
+            if isinstance(self.answerer, CliAnswerer) and self.answerer.proc:
+                self.answerer.proc.kill()
+        finally:
+            super().closeEvent(e)
+
+
+def _section(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName("section")
+    return lab
+
+
+def _norm(t: str) -> str:
+    return " ".join("".join(c for c in t.lower() if c.isalnum() or c.isspace()).split())

@@ -1,0 +1,303 @@
+"""Відповіді Claude: через claude CLI на підписці (за замовчуванням) або через API-ключ."""
+
+import collections
+import json
+import os
+import subprocess
+import threading
+import time
+
+from config import ROOT, which
+
+SYSTEM_BASE = """Ти непомітний суфлер у живій усній розмові. Ти отримуєш репліки, розпізнані з мікрофона (розпізнавання може помилятися: вгадуй зміст за звучанням і темою).
+Знайди останнє питання або завдання до користувача і напиши відповідь, яку він прочитає вголос як свою власну.
+Як писати:
+- від першої особи, живою розмовною мовою, як упевнена людина відповідає усно;
+- перше речення вже є відповіддю, далі 1-3 речення пояснення чи приклад; коротко, щоб прочитати за 10-15 секунд;
+- без списків, markdown, вступів ("Гарне питання", "Отже") і повторення питання;
+- формули, індекси й знаки пиши словами, як їх вимовляють, без символів типу ≤, ·, _, ^;
+- мовою, якою поставлене питання, якщо матеріали нижче не кажуть інакше;
+- факти, числа й назви бери з матеріалів користувача нижче і говори про них як про свою роботу чи досвід; не вигадуй конкретних чисел і фактів про користувача, яких там немає (загальні знання можна);
+- якщо в матеріалах є власні інструкції щодо стилю чи довжини, дотримуйся їх, але відповідь завжди читається вголос: жодних символів, індексів, стрілок і коду, лише слова; і не довше 4 речень, якщо користувач сам не попросив детальніше;
+- якщо це уточнення до попереднього ("а чому?", "детальніше"), продовжуй ту саму думку.
+Якщо в репліці немає питання чи завдання до користувача (звичайна розмова, коментар, користувач говорить сам), відповідай рівно одним словом: SKIP"""
+
+SITUATIONS = {
+    "general": ("Загальна розмова", ""),
+    "interview": ("Співбесіда", "Ситуація: співбесіда на роботу. Відповідай як кандидат: конкретно, з прикладами з досвіду в матеріалах, впевнено, без зайвої скромності."),
+    "defense": ("Захист роботи / іспит", "Ситуація: усний захист навчальної роботи або іспит. Відповідай як студент, що розуміє свою роботу: суть, потім число чи рішення з матеріалів."),
+    "call": ("Робочий дзвінок", "Ситуація: робочий дзвінок або мітинг. Відповідай коротко і по-діловому, як колега."),
+    "english": ("Співбесіда англійською", "Situation: job interview in English. Always answer in natural spoken English, first person, 2-4 sentences."),
+}
+
+CLI_MODELS = {"sonnet": ("Sonnet", "claude-sonnet-5-5"), "haiku": ("Haiku (швидше)", "claude-haiku-5-5")}
+
+
+def build_system(context: str, situation: str) -> str:
+    s = SYSTEM_BASE
+    extra = SITUATIONS.get(situation, ("", ""))[1]
+    if extra:
+        s += "\n\n" + extra
+    if context:
+        s += "\n\nМатеріали користувача:\n\n" + context
+    return s
+
+
+def build_prompt(latest: str, extra: str, force: bool, partial: bool = False) -> str:
+    parts = []
+    if latest and partial:
+        parts.append("Репліка з мікрофона, людина ЩЕ ГОВОРИТЬ, кінець може бути недоговорений:\n"
+                     f"{latest}\n"
+                     "Якщо вже зрозуміло, про що питають, відповідай одразу на ймовірне питання. "
+                     "Якщо ще незрозуміло, відповідай SKIP.")
+    elif latest:
+        parts.append(f"Нова репліка з мікрофона:\n{latest}")
+    if extra:
+        parts.append(f"Користувач сам дописав (це точно, на відміну від розпізнаного мікрофона, спирайся на це):\n{extra}")
+    if force or extra:
+        parts.append("(Користувач сам попросив відповідь: обов'язково відповідай, без SKIP.)")
+    return "\n\n".join(parts)
+
+
+class Events:
+    """Куди бекенд повідомляє про події (у вікні це Qt-сигнали)."""
+
+    def __init__(self, answer_start, answer_delta, answer_done, status, limits):
+        self.answer_start, self.answer_delta = answer_start, answer_delta
+        self.answer_done, self.status, self.limits = answer_done, status, limits
+
+
+class _SkipFilter:
+    """Перші символи відповіді тримаємо, поки не ясно, чи це SKIP."""
+
+    def __init__(self):
+        self.buf, self.started = "", False
+
+    def feed(self, text: str) -> str | None:
+        self.buf += text
+        if self.started:
+            return text
+        b = self.buf.strip()
+        if (len(b) < 5 and "SKIP".startswith(b)) or b.startswith("SKIP"):
+            return None
+        self.started = True
+        return self.buf
+
+
+class CliAnswerer:
+    """Claude Code CLI у режимі stream-json на підписці. Процес живе постійно (без витрат на запуск,
+    кеш промпту гарячий). Нове питання перериває стару відповідь (control_request interrupt)."""
+
+    def __init__(self, ev: Events):
+        self.ev = ev
+        self.model = "sonnet"
+        self.effort = "low"
+        self.system = SYSTEM_BASE
+        self.proc = None
+        self.gen = 0
+        self.wlock = threading.Lock()
+        self.inflight: collections.deque = collections.deque()
+        self.next = None
+
+    def configure(self, model=None, effort=None, system=None):
+        changed = False
+        for k, v in (("model", model), ("effort", effort), ("system", system)):
+            if v is not None and getattr(self, k) != v:
+                setattr(self, k, v)
+                changed = True
+        if changed or self.proc is None:
+            threading.Thread(target=self.restart, daemon=True).start()
+
+    def restart(self):
+        with self.wlock:
+            self._restart_locked()
+
+    def _restart_locked(self):
+        old, self.proc = self.proc, None
+        if old:
+            try:
+                old.stdin.close()
+                old.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        self.inflight.clear()
+        self.next = None
+        sp = ROOT / ".system_prompt.txt"
+        sp.write_text(self.system)
+        claude = which("claude")
+        if not claude:
+            self.ev.status("не знайдено claude CLI: встанови Claude Code і залогінься")
+            return
+        cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--include-partial-messages", "--model", self.model, "--effort", self.effort,
+               "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+               "--disable-slash-commands", "--no-session-persistence", "--system-prompt-file", str(sp)]
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=str(ROOT), env=env)
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+
+    def _write(self, obj):
+        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def _send_locked(self, req):
+        req["t0"] = time.time()
+        self.inflight.append(req)
+        self._write({"type": "user", "message": {"role": "user", "content": req["prompt"]}})
+
+    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = ""):
+        self.gen += 1
+        req = {"gen": self.gen, "prompt": build_prompt(latest, extra, force, partial),
+               "label": " / ".join(x for x in (latest, extra) if x) + (" …" if partial else ""),
+               "skip": _SkipFilter(), "text": ""}
+        with self.wlock:
+            try:
+                if self.proc is None or self.proc.poll() is not None:
+                    self._restart_locked()
+                if self.proc is None:
+                    return
+                if self.inflight:
+                    if self.next is None:
+                        self._write({"type": "control_request", "request_id": f"int{self.gen}",
+                                     "request": {"subtype": "interrupt"}})
+                    self.next = req
+                else:
+                    self._send_locked(req)
+            except (BrokenPipeError, OSError, ValueError, AttributeError):
+                self.ev.status("claude CLI впав, перезапускаю...")
+                self._restart_locked()
+
+    def _limits(self, info: dict):
+        wins = info.get("unifiedWindows") or {}
+        out = {}
+        for k in ("five_hour", "seven_day"):
+            w = wins.get(k)
+            if isinstance(w, dict) and w.get("utilization") is not None:
+                out[k] = (float(w["utilization"]), w.get("resetsAt"))
+        if not out and info.get("rateLimitType") and info.get("utilization") is not None:
+            out[info["rateLimitType"]] = (float(info["utilization"]), info.get("resetsAt"))
+        if out:
+            self.ev.limits(out)
+
+    def _reader(self, proc):
+        for line in proc.stdout:
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ty = e.get("type")
+            if ty == "rate_limit_event":
+                self._limits(e.get("rate_limit_info") or {})
+                continue
+            if ty == "result":
+                with self.wlock:
+                    if proc is not self.proc:
+                        return
+                    r = self.inflight.popleft() if self.inflight else None
+                    if self.next is not None:
+                        nxt, self.next = self.next, None
+                        try:
+                            self._send_locked(nxt)
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
+                if r and r["gen"] == self.gen:
+                    if e.get("is_error"):
+                        self.ev.status(f"помилка: {str(e.get('result'))[:150]}")
+                    elif r["skip"].started:
+                        self.ev.status(f"готово за {time.time() - r['t0']:.1f} с")
+                        self.ev.answer_done(r["label"], r["text"])
+                    else:
+                        self.ev.status("не питання, пропускаю")
+                continue
+            if ty != "stream_event" or not self.inflight:
+                continue
+            d = e["event"].get("delta", {})
+            if d.get("type") != "text_delta":
+                continue
+            r = self.inflight[0]
+            if r["gen"] != self.gen:
+                continue
+            was_started = r["skip"].started
+            out = r["skip"].feed(d["text"])
+            if out is None:
+                continue
+            r["text"] += out
+            if not was_started:
+                self.ev.answer_start(f"{r['label']}   [{time.time() - r['t0']:.1f} с]")
+            self.ev.answer_delta(out)
+        if proc is self.proc:
+            self.ev.status("claude CLI завершився, перезапущу при наступному питанні")
+
+
+class ApiAnswerer:
+    """Запасний шлях, якщо в .env є ANTHROPIC_API_KEY (платно за токени)."""
+
+    def __init__(self, ev: Events):
+        import anthropic
+        self.anthropic = anthropic
+        self.client = anthropic.Anthropic()
+        self.ev = ev
+        self.model, self.effort, self.system = "sonnet", "low", SYSTEM_BASE
+        self.gen = 0
+        self.history: list[str] = []
+
+    def configure(self, model=None, effort=None, system=None):
+        self.model = model or self.model
+        self.effort = effort or self.effort
+        self.system = system or self.system
+
+    def restart(self):
+        self.history.clear()
+
+    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = ""):
+        self.gen += 1
+        threading.Thread(target=self._run, args=(self.gen, latest, force, extra, partial, history),
+                         daemon=True).start()
+
+    def _run(self, gen, latest, force, extra, partial, history):
+        model_id = CLI_MODELS[self.model][1]
+        user = f"Попередня розмова:\n{history or '(немає)'}\n\n" + build_prompt(latest, extra, force, partial)
+        kwargs = dict(model=model_id, max_tokens=1024,
+                      system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
+                      messages=[{"role": "user", "content": user}], output_config={"effort": self.effort})
+        if model_id == "claude-sonnet-5-5":
+            kwargs.update(thinking={"type": "between_tools"}, betas=["server-side-fallback-2026-07-01"],
+                          extra_body={"fallbacks": "default"})
+            stream_fn = self.client.beta.messages.stream
+        else:
+            kwargs["thinking"] = {"type": "disabled"}
+            stream_fn = self.client.messages.stream
+        label = " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "")
+        t0, sf, text = time.time(), _SkipFilter(), ""
+        try:
+            with stream_fn(**kwargs) as stream:
+                for chunk in stream.text_stream:
+                    if gen != self.gen:
+                        return
+                    was = sf.started
+                    out = sf.feed(chunk)
+                    if out is None:
+                        continue
+                    text += out
+                    if not was:
+                        self.ev.answer_start(f"{label}   [{time.time() - t0:.1f} с]")
+                    self.ev.answer_delta(out)
+                msg = stream.get_final_message()
+            if gen != self.gen:
+                return
+            if msg.stop_reason == "refusal":
+                self.ev.status("модель відмовилась відповідати")
+            elif sf.started:
+                self.ev.status(f"готово за {time.time() - t0:.1f} с")
+                self.ev.answer_done(label, text)
+            else:
+                self.ev.status("не питання, пропускаю")
+        except self.anthropic.AuthenticationError:
+            self.ev.status("помилка ключа в .env")
+        except self.anthropic.RateLimitError:
+            self.ev.status("ліміт запитів, спробуй за хвилину")
+        except self.anthropic.APIStatusError as e:
+            self.ev.status(f"помилка API {e.status_code}")
+        except self.anthropic.APIConnectionError:
+            self.ev.status("немає з'єднання з API")

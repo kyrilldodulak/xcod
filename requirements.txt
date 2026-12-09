@@ -1,0 +1,9 @@
+anthropic==2.18.0
+mlx==0.32.5
+mlx-whisper==0.4.3
+numpy==2.5.5
+onnxruntime==1.32.0
+pyobjc-core==13.1
+pyobjc-framework-cocoa==13.1
+pyqt6==6.12.1
+sounddevice==0.5.6
