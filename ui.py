@@ -230,7 +230,7 @@ class Window(QWidget):
             self.device.setCurrentIndex(max(self.device.findText(self.s["device"]), 0))
         self.device.currentTextChanged.connect(lambda t: self._set("device", t))
         self.situation = self._combo({k: v[0] for k, v in SITUATIONS.items()}, self.s.get("situation", "general"),
-                                     lambda k: (self._set("situation", k), self._apply_context()))
+                                     self._set_situation)
         for w in (self.ctx_btn, self.device, self.situation):
             r1.addWidget(w)
         v.addLayout(r1)
@@ -310,6 +310,15 @@ class Window(QWidget):
         self.s[key] = value
         config.save_settings(self.s)
 
+    def _set_situation(self, key):
+        self._set("situation", key)
+        # англійська співбесіда: питання англійською, тож і розпізнавання англійське
+        if key == "english" and self.lang.currentData() != "en":
+            self.lang.setCurrentIndex(self.lang.findData("en"))
+        elif key != "english" and self.lang.currentData() == "en":
+            self.lang.setCurrentIndex(self.lang.findData("uk"))
+        self._apply_context()
+
     def _set_on_top(self, on):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.show()
@@ -381,7 +390,8 @@ class Window(QWidget):
         threading.Thread(target=self.answerer.restart, daemon=True).start()
 
     def _answers_for_reading(self) -> list[str]:
-        return [self.cur_a] + [a for _, a in self.past[-3:][::-1]]
+        # читають лише основну частину (без перекладу після ---)
+        return [_main_part(self.cur_a)] + [_main_part(a) for _, a in self.past[-3:][::-1]]
 
     def _check_reading(self, text: str) -> bool:
         hit = reading.detect(text, self._answers_for_reading(), self.read_upto)
@@ -461,12 +471,15 @@ class Window(QWidget):
         self.transcript.moveCursor(QTextCursor.MoveOperation.End)
 
     def _render_answer(self):
-        spans = reading.word_spans(self.cur_a)
+        main, trans = _split_translation(self.cur_a)
+        spans = reading.word_spans(main)
         cut = spans[self.read_upto][1] if 0 <= self.read_upto < len(spans) else 0
-        read = html.escape(self.cur_a[:cut]).replace("\n", "<br>")
-        rest = html.escape(self.cur_a[cut:]).replace("\n", "<br>")
+        read = html.escape(main[:cut]).replace("\n", "<br>")
+        rest = html.escape(main[cut:]).replace("\n", "<br>")
+        tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:13px">{html.escape(trans).replace(chr(10), "<br>")}</div>'
+              if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
-                            f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>')
+                            f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>{tr}')
 
     def _render_history(self):
         sb = self.history.verticalScrollBar()
@@ -520,6 +533,19 @@ class Window(QWidget):
                 self.answerer.proc.kill()
         finally:
             super().closeEvent(e)
+
+
+def _split_translation(text: str) -> tuple[str, str]:
+    """Англійська співбесіда: "відповідь\n---\nпереклад". Інакше перекладу немає."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.strip() == "---":
+            return "\n".join(lines[:i]).strip(), "\n".join(lines[i + 1:]).strip()
+    return text, ""
+
+
+def _main_part(text: str) -> str:
+    return _split_translation(text)[0]
 
 
 def _section(text: str) -> QLabel:

@@ -77,10 +77,21 @@ def detect(phrase: str, answers: list[str], upto: int = -1, threshold: float = 0
         return None
     _, k, last = best
     if k == 0:
-        words = _W.findall(answers[0])
-        start = max(0, upto - 3)
-        end = min(len(words), start + n_words * 2 + 8)
-        window = " ".join(words[start:end])
-        _, wlast = match(phrase, window)
-        last = start + wlast if wlast >= 0 else upto
+        last = progress(phrase, answers[0], upto)
     return k, last
+
+
+def progress(phrase: str, answer: str, upto: int) -> int:
+    """До якого слова відповіді дочитано. Беремо лише хвіст почутого (останні 8 слів: те, що щойно
+    прочитали) і шукаємо його біля поточної позиції; якщо там нема, то по всій відповіді (стрибок)."""
+    tail = " ".join(_W.findall(phrase)[-8:])
+    words = _W.findall(answer)
+    start = max(0, upto - 3)
+    window = " ".join(words[start:start + 24])
+    ratio, wlast = match(tail, window)
+    if ratio >= 0.5 and wlast >= 0:
+        return max(upto, start + wlast)
+    ratio, glast = match(tail, answer)
+    if ratio >= 0.75 and glast >= 0:
+        return glast
+    return upto
