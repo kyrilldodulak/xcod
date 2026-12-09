@@ -259,7 +259,13 @@ class Window(QWidget):
         self.top = self._check("поверх", "on_top")
         self.top.toggled.connect(self._set_on_top)
         self.level = QLabel("○")
-        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, self.level):
+        smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
+        bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
+        for b, d in ((smaller, -2), (bigger, 2)):
+            b.setFixedWidth(40); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
+        for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
+            QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
+        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, smaller, bigger, self.level):
             r3.addWidget(w)
         v.addLayout(r3)
 
@@ -290,6 +296,7 @@ class Window(QWidget):
         split.addWidget(top); split.addWidget(bottom)
         split.setSizes([400, 200])
         v.addWidget(split, 1)
+        self._font_step(0)
 
         self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True)
         self.limit_label = QLabel("Ліміт: з'явиться після першої відповіді")
@@ -318,6 +325,16 @@ class Window(QWidget):
         elif key != "english" and self.lang.currentData() == "en":
             self.lang.setCurrentIndex(self.lang.findData("uk"))
         self._apply_context()
+
+    def _font_step(self, delta: int):
+        """Розмір шрифту відповіді (і пропорційно попередніх), зберігається між запусками."""
+        size = max(12, min(40, int(self.s.get("font_size", 19)) + delta))
+        if delta:
+            self._set("font_size", size)
+        self.answer.setStyleSheet(f"font-size: {size}px;")
+        self.history.setFont(QFont("Helvetica Neue", max(11, size - 6)))
+        if delta:
+            self._render_answer(); self._render_history()
 
     def _set_on_top(self, on):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
@@ -479,7 +496,7 @@ class Window(QWidget):
         cut = spans[self.read_upto][1] if 0 <= self.read_upto < len(spans) else 0
         read = html.escape(main[:cut]).replace("\n", "<br>")
         rest = html.escape(main[cut:]).replace("\n", "<br>")
-        tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:13px">{html.escape(trans).replace(chr(10), "<br>")}</div>'
+        tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:{max(12, int(self.s.get("font_size", 19)) - 5)}px">{html.escape(trans).replace(chr(10), "<br>")}</div>'
               if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
                             f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>{tr}')
