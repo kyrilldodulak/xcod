@@ -9,7 +9,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSplitter, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -69,7 +69,7 @@ class ContextDialog(QDialog):
         v.addWidget(self.total)
         row = QHBoxLayout()
         add = QPushButton("Додати папку…"); add.clicked.connect(self._add)
-        rem = QPushButton("Прибрати додану"); rem.clicked.connect(self._remove)
+        rem = QPushButton("Прибрати вибрану папку"); rem.clicked.connect(self._remove)
         opn = QPushButton("Відкрити context/ у Finder")
         opn.clicked.connect(lambda: subprocess.run(["open", str(config.CONTEXT_DIR)]))
         for b in (add, rem, opn):
@@ -131,13 +131,26 @@ class ContextDialog(QDialog):
         it = self.tree.currentItem()
         while it and it.parent():
             it = it.parent()
-        if it:
-            key = it.data(0, Qt.ItemDataRole.UserRole)[1]
-            if key in self.external:
-                self._collect()
-                self.external.remove(key)
-                self.selected.discard(key)
-                self._populate()
+        if not it:
+            self.total.setText("Спершу клацни на папку в списку, потім «Прибрати вибрану папку».")
+            return
+        key = it.data(0, Qt.ItemDataRole.UserRole)[1]
+        self._collect()
+        if key in self.external:  # додана ззовні: лише прибрати зі списку, файли лишаються на місці
+            self.external.remove(key)
+        else:  # папка всередині context/: у Кошик (можна відновити)
+            path = config.CONTEXT_DIR / key
+            ans = QMessageBox.question(self, "Xcod", f"Перемістити папку «{key}» у Кошик?\nЇї можна буде відновити з Кошика.")
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            from Foundation import NSURL, NSFileManager
+            ok, _, err = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
+                NSURL.fileURLWithPath_(str(path)), None, None)
+            if not ok:
+                QMessageBox.warning(self, "Xcod", f"Не вдалося: {err}")
+                return
+        self.selected.discard(key)
+        self._populate()
 
     def _collect(self):
         sel, exc = set(), set()
@@ -262,7 +275,7 @@ class Window(QWidget):
         smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
         bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
         for b, d in ((smaller, -2), (bigger, 2)):
-            b.setFixedWidth(40); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
+            b.setFixedWidth(46); b.setStyleSheet("padding: 5px 0px;"); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
         for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
             QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
         for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, smaller, bigger, self.level):
