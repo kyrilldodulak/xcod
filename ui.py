@@ -11,7 +11,7 @@ from pathlib import Path
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSplitter, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -423,6 +423,7 @@ class Window(QWidget):
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self._clear)
+        QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=self._copy_code)
         # знімок / запис / область: глобально ⌃⌥S / ⌃⌥R / ⌃⌥A (працюють і коли активний Zoom чи браузер)
         self.hotkeys = screen.GlobalHotkeys()
         acts = {1: self._snap, 2: self._toggle_record, 3: self._pick_area}
@@ -795,7 +796,15 @@ class Window(QWidget):
         self.cur_a += text
         self._render_answer()
 
+    def _copy_code(self):
+        blocks = code_blocks(self.cur_a)
+        if blocks:
+            QApplication.clipboard().setText("\n\n".join(blocks))
+            self.status.setText("код скопійовано")
+
     def _answer_done(self, question: str, answer: str):
+        if code_blocks(answer):
+            QTimer.singleShot(50, lambda: self.status.setText(self.status.text() + " · ⌘⇧C скопіювати код"))
         try:
             config.LOG_DIR.mkdir(exist_ok=True)
             f = config.LOG_DIR / f"{dt.date.today().isoformat()}.md"
@@ -849,21 +858,45 @@ def _split_translation(text: str) -> tuple[str, str]:
 _SENT_END = re.compile(r"[.!?…](?=\s|$)")
 
 
+_FENCE = re.compile(r"```[^\n`]*\n?(.*?)(?:```|$)", re.DOTALL)
+_PRE = ("<pre style=\"font-family:Menlo;font-size:13px;background:#f3f3f6;color:#1d1d1f;"
+        "border-radius:6px;padding:8px;margin:6px 0\">{}</pre>")
+
+
 def _first_sentence_end(text: str) -> int:
-    """Кінець першого речення (головна відповідь). Поки речення ще пишеться, увесь текст."""
-    m = _SENT_END.search(text, 12)
-    return m.end() if m else len(text)
+    """Кінець першого речення (головна відповідь). Поки речення ще пишеться, увесь текст. Не заходить у код."""
+    fence = text.find("```")
+    head = text if fence < 0 else text[:fence]
+    m = _SENT_END.search(head, 12)
+    return m.end() if m else len(head)
 
 
-def _rich(text: str, cut: int = 0, bold_end: int = 0) -> str:
-    """Текст відповіді в HTML: перше речення (до bold_end) жирним, прочитане (до cut) сірим."""
-    marks = sorted({0, len(text), min(max(cut, 0), len(text)), min(max(bold_end, 0), len(text))})
+def code_blocks(text: str) -> list[str]:
+    return [m.group(1).rstrip() for m in _FENCE.finditer(text) if m.group(1).strip()]
+
+
+def _plain(text: str, cut: int, bold_end: int, base: int) -> str:
+    marks = sorted({base, base + len(text)} | {x for x in (cut, bold_end) if base < x < base + len(text)})
     out = []
     for a, b in zip(marks, marks[1:]):
-        h = html.escape(text[a:b]).replace("\n", "<br>")
+        h = html.escape(text[a - base:b - base]).replace("\n", "<br>")
         if a < bold_end:
             h = f"<b>{h}</b>"
         out.append(f'<span style="color:#b0b0b0">{h}</span>' if a < cut else h)
+    return "".join(out)
+
+
+def _rich(text: str, cut: int = 0, bold_end: int = 0) -> str:
+    """Текст відповіді в HTML: перше речення жирним, прочитане (до cut) сірим, код блоком моноширинним."""
+    out, pos = [], 0
+    for m in _FENCE.finditer(text):
+        out.append(_plain(text[pos:m.start()].rstrip("\n"), cut, bold_end, pos))
+        if m.group(1).strip():
+            out.append(_PRE.format(html.escape(m.group(1).rstrip("\n"))))
+        pos = m.end()
+        while pos < len(text) and text[pos] == "\n":  # порожні рядки навколо коду дає вже сам блок
+            pos += 1
+    out.append(_plain(text[pos:], cut, bold_end, pos))
     return "".join(out)
 
 
