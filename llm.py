@@ -66,8 +66,17 @@ def build_system(context: str, situation: str) -> str:
     return s
 
 
-def build_prompt(latest: str, extra: str, force: bool, partial: bool = False) -> str:
+def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
+                 screen_text: str = "", n_images: int = 0) -> str:
     parts = []
+    if n_images:
+        parts.append(f"До питання додано {n_images} кадр(и) з екрана користувача в порядку часу (він міг гортати). "
+                     "Якщо питають про те, що на екрані (графік, схема, таблиця, код), спирайся на кадри: що по осях, "
+                     "що показано, головний висновок; кілька кадрів описуй як одне ціле. Числа й назви бери з "
+                     "матеріалів, якщо вони там є. Говори як людина, що показує свою роботу.")
+    if screen_text:
+        parts.append("Текст з екрана користувача (розпізнаний автоматично, можливі помилки в окремих літерах; "
+                     "спирайся на нього, якщо питають про те, що показано):\n" + screen_text)
     if latest and partial:
         parts.append("Репліка з мікрофона, людина ЩЕ ГОВОРИТЬ, кінець може бути недоговорений:\n"
                      f"{latest}\n"
@@ -80,6 +89,16 @@ def build_prompt(latest: str, extra: str, force: bool, partial: bool = False) ->
     if force or extra:
         parts.append("(Користувач сам попросив відповідь: обов'язково відповідай, без SKIP.)")
     return "\n\n".join(parts)
+
+
+def make_content(prompt: str, images: list[bytes] | None):
+    """Текст або [картинки..., текст] для повідомлення користувача."""
+    if not images:
+        return prompt
+    import base64
+    return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                         "data": base64.b64encode(b).decode()}} for b in images] + \
+           [{"type": "text", "text": prompt}]
 
 
 class Events:
@@ -167,12 +186,25 @@ class CliAnswerer:
     def _send_locked(self, req):
         req["t0"] = time.time()
         self.inflight.append(req)
-        self._write({"type": "user", "message": {"role": "user", "content": req["prompt"]}})
+        self._write({"type": "user", "message": {"role": "user", "content": make_content(req["prompt"], req.get("images"))}})
 
-    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = ""):
+    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = "",
+            screen=None):
+        with self.wlock:
+            # запит з екраном не перебиваємо ранніми здогадками: інакше кадри доведеться слати ще раз
+            if partial and any(r.get("screen") for r in self.inflight):
+                return
+            if partial and self.next is not None and self.next.get("screen"):
+                return
+            if screen is None and self.next is not None and self.next.get("screen"):
+                screen = self.next["screen_obj"]  # запит з екраном ще в черзі: новий запит забирає кадри собі
         self.gen += 1
-        req = {"gen": self.gen, "prompt": build_prompt(latest, extra, force, partial),
-               "label": " / ".join(x for x in (latest, extra) if x) + (" …" if partial else ""),
+        images = screen.images if screen else None
+        req = {"gen": self.gen, "screen": bool(screen), "screen_obj": screen, "images": images,
+               "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
+                                      len(images or [])),
+               "label": " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "")
+                        + (f"  ·  {screen.label()}" if screen else ""),
                "skip": _SkipFilter(), "text": ""}
         with self.wlock:
             try:
@@ -273,14 +305,17 @@ class ApiAnswerer:
     def restart(self):
         self.history.clear()
 
-    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = ""):
+    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = "",
+            screen=None):
         self.gen += 1
-        threading.Thread(target=self._run, args=(self.gen, latest, force, extra, partial, history),
+        threading.Thread(target=self._run, args=(self.gen, latest, force, extra, partial, history, screen),
                          daemon=True).start()
 
-    def _run(self, gen, latest, force, extra, partial, history):
+    def _run(self, gen, latest, force, extra, partial, history, screen=None):
         model_id = CLI_MODELS[self.model][1]
-        user = f"Попередня розмова:\n{history or '(немає)'}\n\n" + build_prompt(latest, extra, force, partial)
+        images = screen.images if screen else None
+        user = make_content(f"Попередня розмова:\n{history or '(немає)'}\n\n" + build_prompt(
+            latest, extra, force, partial, screen.text if screen else "", len(images or [])), images)
         kwargs = dict(model=model_id, max_tokens=1024,
                       system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
                       messages=[{"role": "user", "content": user}], output_config={"effort": self.effort})
@@ -291,7 +326,8 @@ class ApiAnswerer:
         else:
             kwargs["thinking"] = {"type": "disabled"}
             stream_fn = self.client.messages.stream
-        label = " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "")
+        label = " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "") + \
+            (f"  ·  {screen.label()}" if screen else "")
         t0, sf, text = time.time(), _SkipFilter(), ""
         try:
             with stream_fn(**kwargs) as stream:

@@ -4,6 +4,7 @@ import datetime as dt
 import html
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
 import config
 import context as ctx
 import reading
+import screen
 from asr import LANGUAGES, WHISPER_MODELS, Whisper
 from audio import MicSource, Segmenter, input_devices
 from llm import CLI_MODELS, SITUATIONS, ApiAnswerer, CliAnswerer, Events, build_system
@@ -47,6 +49,8 @@ class Bus(QObject):
     answer_delta = pyqtSignal(str)
     answer_done = pyqtSignal(str, str)
     limits = pyqtSignal(dict)
+    shot = pyqtSignal(object)            # screen.Shot, готовий для моделі
+    rec_progress = pyqtSignal(float, int)
 
 
 # ---------------------------------------------------------------- вибір контекстів
@@ -242,6 +246,9 @@ class Window(QWidget):
         self.cur_q, self.cur_a, self.read_upto = "", "", -1
         self.spec_text, self.spec_words, self.spec_count = "", 0, 0
         self.limits_info: dict = {}
+        self.shot = None                       # кадри з екрана, що чекають на питання
+        self.recorder = None
+        self.area = None                       # вибрана область екрана (QRect) або None
 
         self.asr = Whisper()
         self.asr.key = self.s["whisper"] if self.s["whisper"] in WHISPER_MODELS else "turbo"
@@ -264,6 +271,9 @@ class Window(QWidget):
         self.bus.answer_delta.connect(self._answer_delta)
         self.bus.answer_done.connect(self._answer_done)
         self.bus.limits.connect(self._show_limits)
+        self.bus.shot.connect(self._shot_ready)
+        self.bus.rec_progress.connect(lambda sec, n: self.status.setText(
+            f"⏺ запис {sec:.0f} с · {n} кадр(ів) · ⌃⌥R або «Стоп», щоб відповісти"))
         self._apply_context()
         threading.Thread(target=self._warmup, daemon=True).start()
 
@@ -340,6 +350,19 @@ class Window(QWidget):
             r3.addWidget(w)
         v.addLayout(r3)
 
+        r4 = QHBoxLayout()
+        snap = QPushButton("📷 Знімок"); snap.clicked.connect(self._snap)
+        snap.setToolTip("Знімок вікна, з яким ти працюєш: відповідь врахує, що на екрані")
+        self.rec_btn = QPushButton("⏺ Запис"); self.rec_btn.clicked.connect(self._toggle_record)
+        self.rec_btn.setToolTip("Знімати вікно, поки гортаєш (до 20 с); повторне натискання зупиняє і відповідає")
+        area = QPushButton("▭ Область"); area.clicked.connect(self._pick_area)
+        area.setToolTip("Обвести частину екрана: знімок і запис братимуть лише її (дешевше й точніше)")
+        self.keys_hint = QLabel(); self.keys_hint.setObjectName("muted")
+        for w in (snap, self.rec_btn, area, self.keys_hint):
+            r4.addWidget(w)
+        r4.addStretch(1)
+        v.addLayout(r4)
+
         self.transcript = QTextEdit(readOnly=True)
         self.transcript.setMaximumHeight(110)
         self.transcript.setFont(QFont("Menlo", 11))
@@ -378,6 +401,111 @@ class Window(QWidget):
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self._clear)
+        # знімок / запис / область: глобально ⌃⌥S / ⌃⌥R / ⌃⌥A (працюють і коли активний Zoom чи браузер)
+        self.hotkeys = screen.GlobalHotkeys()
+        acts = {1: self._snap, 2: self._toggle_record, 3: self._pick_area}
+        ok = all(self.hotkeys.register(i, key, screen.GlobalHotkeys.CTRL | screen.GlobalHotkeys.OPT)
+                 for i, key in ((1, 1), (2, 15), (3, 0)))  # S, R, A
+        self.hotkeys.pressed.connect(lambda i: acts.get(i, lambda: None)())
+        if not ok:  # запасний варіант: лише коли вікно Xcod активне
+            for keys, fn in (("Ctrl+Shift+S", self._snap), ("Ctrl+Shift+R", self._toggle_record),
+                             ("Ctrl+Shift+A", self._pick_area)):
+                QShortcut(QKeySequence(keys), self, activated=fn)
+        self.keys_hint.setText("⌃⌥S знімок · ⌃⌥R запис · ⌃⌥A область" if ok else "⌘⇧S знімок · ⌘⇧R запис · ⌘⇧A область")
+
+    # ---------- екран
+    def _screen_target(self):
+        if self.area is not None:
+            return screen.area_target(self.area)
+        t = screen.target_window()
+        return ("window", t[0]) if t else None
+
+    def _screen_ok(self) -> bool:
+        if screen.has_permission():
+            return True
+        screen.request_permission()
+        self.status.setText("Дозволь Xcod запис екрана: Системні параметри → Конфіденційність і безпека → "
+                            "Запис екрана, потім перезапусти Xcod")
+        return False
+
+    def _heard_question(self) -> str:
+        with self.lock:
+            return " ".join(self.pending or self.lines[-2:])
+
+    def _snap(self):
+        if self.recorder is not None:
+            return self._toggle_record()
+        if not self._screen_ok():
+            return
+        target = self._screen_target()
+        if target is None:
+            self.status.setText("не знайшов вікна для знімка")
+            return
+        self.status.setText("📷 знімаю...")
+        q = self._heard_question()
+
+        def work():
+            img = screen.grab(target)
+            self.bus.shot.emit(screen.prepare([img], q) if img is not None else None)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _toggle_record(self):
+        if self.recorder is not None:
+            rec, self.recorder = self.recorder, None
+            self.rec_btn.setText("⏺ Запис"); self.rec_btn.setObjectName(""); self._repolish(self.rec_btn)
+            self.status.setText("📷 обробляю кадри...")
+            q = self._heard_question()
+
+            def work():
+                rec.stop(); rec.join()
+                self.bus.shot.emit(screen.prepare(rec.frames, q) if rec.frames else None)
+            threading.Thread(target=work, daemon=True).start()
+            return
+        if not self._screen_ok():
+            return
+        target = self._screen_target()
+        if target is None:
+            self.status.setText("не знайшов вікна для запису")
+            return
+        self.recorder = screen.Recorder(target, self.bus.rec_progress.emit)
+        self.rec_btn.setText("⏹ Стоп"); self.rec_btn.setObjectName("primary"); self._repolish(self.rec_btn)
+        self.recorder.start()
+        QTimer.singleShot(int(screen.RECORD_SEC * 1000) + 300,
+                          lambda r=self.recorder: self._toggle_record() if self.recorder is r else None)
+
+    def _pick_area(self):
+        if self.area is not None:
+            self.area = None
+            self.status.setText("▭ область скинута: знімаю все вікно")
+            return
+        if not self._screen_ok():
+            return
+        self._picker = screen.AreaPicker()
+        self._picker.picked.connect(self._area_picked)
+        self._picker.show_over_everything()
+
+    def _area_picked(self, rect):
+        self.area = rect
+        self.status.setText("▭ область вибрана: знімок і запис беруть лише її (⌃⌥A ще раз, щоб скинути)"
+                            if rect else "область не вибрана")
+
+    def _shot_ready(self, shot):
+        if shot is None:
+            self.status.setText("знімок не вдався (перевір дозвіл на запис екрана)")
+            return
+        self.shot = shot
+        self.status.setText(f"{shot.label()} · відповідаю")
+        self._fire(True)
+
+    def _take_shot(self):
+        shot, self.shot = self.shot, None
+        if shot is not None and time.time() - shot.t > 60:
+            return None
+        return shot
+
+    @staticmethod
+    def _repolish(w):
+        w.style().unpolish(w); w.style().polish(w)
 
     def _restyle_btn(self):
         self.btn.setProperty("listening", "true" if self.listening else "false")
@@ -572,11 +700,13 @@ class Window(QWidget):
                 latest = self.lines[-1]
             elif extra:
                 latest = ""
+            elif self.shot is not None:
+                latest = "(питання ще не почуте) Коротко поясни від першої особи, що показано на екрані."
             else:
                 return
             history = "\n".join(self.lines[-20:])
         self.status.setText("думаю...")
-        self.answerer.ask(latest, force=force, extra=extra, history=history)
+        self.answerer.ask(latest, force=force, extra=extra, history=history, screen=self._take_shot())
 
     # ---------- відповіді
     def _append_transcript(self, html_text: str):
