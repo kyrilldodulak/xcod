@@ -124,6 +124,11 @@ def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
     if screen_text:
         parts.append("Текст з екрана користувача (розпізнаний автоматично, можливі помилки в окремих літерах; "
                      "спирайся на нього, якщо питають про те, що показано):\n" + screen_text)
+    if live and latest == NO_QUESTION_SCREEN:
+        latest = ("(питання ще не прозвучало, користувач показав екран із задачею) Розв'яжи одну задачу повністю, "
+                  "до кінця, у форматі лайвкодингу вище. Не описуй екран і не перелічуй інші задачі.")
+        parts.append(latest)
+        latest = ""
     if latest and partial:
         parts.append("Репліка з мікрофона, людина ЩЕ ГОВОРИТЬ, кінець може бути недоговорений:\n"
                      f"{latest}\n"
@@ -190,7 +195,8 @@ class CliAnswerer:
         self.effort = "low"
         self.system = SYSTEM_BASE
         self.proc = None
-        self.gen = 0
+        self.gen = 0   # запит, чию відповідь зараз показуємо
+        self.seq = 0   # лічильник запитів
         self.wlock = threading.Lock()
         self.inflight: collections.deque = collections.deque()
         self.next = None
@@ -247,15 +253,15 @@ class CliAnswerer:
             screen=None):
         with self.wlock:
             # запит з екраном не перебиваємо ранніми здогадками: інакше кадри доведеться слати ще раз
-            if partial and any(r.get("screen") for r in self.inflight):
+            if partial and any(r.get("screen") or r.get("live") for r in self.inflight):
                 return
             if partial and self.next is not None and self.next.get("screen"):
                 return
             if screen is None and self.next is not None and self.next.get("screen"):
                 screen = self.next["screen_obj"]  # запит з екраном ще в черзі: новий запит забирає кадри собі
-        self.gen += 1
+        self.seq += 1
         images = screen.images if screen else None
-        req = {"gen": self.gen, "screen": bool(screen), "screen_obj": screen, "images": images,
+        req = {"gen": self.seq, "screen": bool(screen), "live": LIVE_MARK in self.system, "screen_obj": screen, "images": images,
                "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
                                       n_images=len(images or []), cautious=self.model == "haiku",
                                       live=LIVE_MARK in self.system),
@@ -269,6 +275,10 @@ class CliAnswerer:
                     self._restart_locked()
                 if self.proc is None:
                     return
+                if self.inflight and not force and (self.inflight[0].get("screen") or self.inflight[0].get("live")):
+                    self.next = req  # відповідь з кодом чи екраном дописується до кінця, репліка почекає
+                    return
+                self.gen = req["gen"]
                 if self.inflight:
                     if self.next is None:
                         self._write({"type": "control_request", "request_id": f"int{self.gen}",
@@ -283,7 +293,8 @@ class CliAnswerer:
     def cancel(self):
         """Відкинути поточну відповідь (її замінить відповідь іншої моделі)."""
         with self.wlock:
-            self.gen += 1
+            self.seq += 1
+            self.gen = self.seq
             self.next = None
             if self.inflight and self.proc is not None and self.proc.poll() is None:
                 try:
@@ -294,7 +305,8 @@ class CliAnswerer:
 
     def busy_with_screen(self) -> bool:
         with self.wlock:
-            return any(r.get("screen") for r in self.inflight) or bool(self.next and self.next.get("screen"))
+            return (any(r.get("screen") or r.get("live") for r in self.inflight)
+                    or bool(self.next and self.next.get("screen")))
 
     def close(self):
         if self.proc:
@@ -329,13 +341,15 @@ class CliAnswerer:
                     if proc is not self.proc:
                         return
                     r = self.inflight.popleft() if self.inflight else None
+                    show = bool(r) and r["gen"] == self.gen
                     if self.next is not None:
                         nxt, self.next = self.next, None
+                        self.gen = nxt["gen"]
                         try:
                             self._send_locked(nxt)
                         except (BrokenPipeError, OSError, ValueError):
                             pass
-                if r and r["gen"] == self.gen:
+                if show:
                     if e.get("is_error"):
                         self.ev.status(f"помилка: {str(e.get('result'))[:150]}")
                     elif r["skip"].started:
