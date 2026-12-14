@@ -446,7 +446,13 @@ class Window(QWidget):
         if self.area is not None:
             return screen.area_target(self.area)
         t = screen.target_window()
-        return ("window", t[0]) if t else None
+        if not t:
+            return None
+        # вікно не перекрите Xcod: знімаємо його ділянку екрана як є (так видно все, що бачиш ти,
+        # навіть якщо програма малює сторінку кількома вікнами, як Chrome на повному екрані)
+        if self.isMinimized() or not self.isVisible() or not self.frameGeometry().intersects(t[1]):
+            return ("rect", t[1])
+        return ("window", t[0])
 
     def _screen_ok(self) -> bool:
         if screen.has_permission():
@@ -475,7 +481,9 @@ class Window(QWidget):
 
         def work():
             img = screen.grab(target)
-            self.bus.shot.emit(screen.prepare([img], q) if img is not None else None)
+            shot = screen.prepare([img], q) if img is not None else None
+            _save_last_shot([img] if img is not None else [], shot)
+            self.bus.shot.emit(shot)
         threading.Thread(target=work, daemon=True).start()
 
     def _toggle_record(self):
@@ -488,7 +496,9 @@ class Window(QWidget):
 
             def work():
                 rec.stop(); rec.join()
-                self.bus.shot.emit(screen.prepare(rec.frames, q) if rec.frames else None)
+                shot = screen.prepare(rec.frames, q) if rec.frames else None
+                _save_last_shot(rec.frames, shot)
+                self.bus.shot.emit(shot)
             threading.Thread(target=work, daemon=True).start()
             return
         if not self._screen_ok():
@@ -799,7 +809,7 @@ class Window(QWidget):
     def _copy_code(self):
         blocks = code_blocks(self.cur_a)
         if blocks:
-            QApplication.clipboard().setText("\n\n".join(blocks))
+            QApplication.clipboard().setText("\n".join(blocks))  # у лайвкодингу кроки склеюються в повний код
             self.status.setText("код скопійовано")
 
     def _answer_done(self, question: str, answer: str):
@@ -844,6 +854,23 @@ _QWORDS = re.compile(r"\b(що|шо|як|яка|який|які|чому|нав�
 
 def _is_question(text: str) -> bool:
     return "?" in text or bool(_QWORDS.search(text))
+
+
+def _save_last_shot(frames, shot):
+    """logs/last_shot: що саме Xcod зняв і що пішло моделі (щоб перевірити, якщо відповідь «не бачить» екрана)."""
+    try:
+        d = config.LOG_DIR / "last_shot"
+        d.mkdir(parents=True, exist_ok=True)
+        for f in d.iterdir():
+            f.unlink()
+        for i, img in enumerate(frames):
+            img.save(str(d / f"frame_{i + 1}.png"))
+        if shot is not None:
+            for i, b in enumerate(shot.images):
+                (d / f"sent_{i + 1}.jpg").write_bytes(b)
+            (d / "sent_text.txt").write_text(shot.text)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _split_translation(text: str) -> tuple[str, str]:

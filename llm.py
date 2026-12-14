@@ -50,6 +50,7 @@ SITUATIONS = {
     "general": ("Загальна розмова", ""),
     "interview": ("Співбесіда", "Ситуація: співбесіда на роботу. Відповідай як кандидат: конкретно, з прикладами з досвіду в матеріалах, впевнено, без зайвої скромності."),
     "defense": ("Захист роботи / іспит", "Ситуація: усний захист навчальної роботи або іспит. Відповідай як студент, що розуміє свою роботу: суть, потім число чи рішення з матеріалів."),
+    "livecode": ("Лайвкодинг", "Ситуація: лайвкодинг на співбесіді. Користувач пише код наживо і водночас пояснює його вголос. Питання не про код відповідай як на співбесіді, коротко і конкретно."),
     "call": ("Робочий дзвінок", "Ситуація: робочий дзвінок або мітинг. Відповідай коротко і по-діловому, як колега."),
     "english": ("Співбесіда англійською", "Ситуація: співбесіда англійською. Питання звучать англійською (розпізнавання може помилятися). Відповідь пиши природною розмовною англійською, яку легко вимовити: прості слова, короткі речення, від першої особи, конкретно, з прикладами з досвіду в матеріалах. Після відповіді обов'язково окремий рядок з трьох дефісів ---, а під ним два рядки українською: \"Питання: <переклад питання>\" і \"Відповідь: <переклад твоєї відповіді>\"."),
 }
@@ -95,10 +96,24 @@ _ASKS_CODE = re.compile(r"напиш\w*\W+(\w+\W+){0,3}(код|функці|ск
                         r"джава|пайтон|sql)|покаж\w* код|write (a |the )?(code|function|query|script|class)", re.I)
 
 
+LIVE_CODE_RULE = (
+    "Виняток із заборони коду, формат лайвкодингу: якщо це задача з програмування (на екрані чи голосом), "
+    "відповідь така, щоб я міг писати код і паралельно пояснювати. "
+    "Перший рядок: підхід одним-двома реченнями, які я скажу ДО коду (ідея рішення і складність словами). "
+    "Далі три-шість кроків у тому порядку, як код пишуть зверху вниз: кожен крок це короткий рядок, що я кажу, "
+    "поки друкую (до дванадцяти слів, від першої особи, словами, без символів), і одразу під ним блок ```мова з "
+    "кодом лише цього кроку. Блоки разом, склеєні по черзі, дають повний робочий код без повторів: сигнатура, "
+    "структура даних, основна логіка, повернення результату. Назви функцій і змінних як у завданні, без коментарів "
+    "у коді. Останній рядок: крайній випадок і перевірка на прикладі з умови, одним реченням.")
+LIVE_MARK = "Ситуація: лайвкодинг"
+
+
 def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
-                 screen_text: str = "", n_images: int = 0, cautious: bool = False) -> str:
+                 screen_text: str = "", n_images: int = 0, cautious: bool = False, live: bool = False) -> str:
     parts = []
-    if n_images or screen_text or _ASKS_CODE.search(f"{latest} {extra}"):
+    if live:
+        parts.append(LIVE_CODE_RULE)
+    elif n_images or screen_text or _ASKS_CODE.search(f"{latest} {extra}"):
         parts.append(CODE_RULE)
     if n_images:
         parts.append(f"До питання додано {n_images} кадр(и) з екрана користувача в порядку часу (він міг гортати). "
@@ -241,7 +256,8 @@ class CliAnswerer:
         images = screen.images if screen else None
         req = {"gen": self.gen, "screen": bool(screen), "screen_obj": screen, "images": images,
                "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
-                                      n_images=len(images or []), cautious=self.model == "haiku"),
+                                      n_images=len(images or []), cautious=self.model == "haiku",
+                                      live=LIVE_MARK in self.system),
                "label": ("📷 екран без питання" if latest == NO_QUESTION_SCREEN else
                          " / ".join(x for x in (latest, extra) if x) + (" …" if partial else ""))
                         + (f"  ·  {screen.label()}" if screen else ""),
@@ -429,8 +445,9 @@ class ApiAnswerer:
         self.last_partial_fast = self.model == "mix" and partial
         images = screen.images if screen else None
         user = make_content(f"Попередня розмова:\n{history or '(немає)'}\n\n" + build_prompt(
-            latest, extra, force, partial, screen.text if screen else "", len(images or [])), images)
-        kwargs = dict(model=model_id, max_tokens=1024,
+            latest, extra, force, partial, screen.text if screen else "", len(images or []),
+            live=LIVE_MARK in self.system), images)
+        kwargs = dict(model=model_id, max_tokens=2048,
                       system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
                       messages=[{"role": "user", "content": user}], output_config={"effort": self.effort})
         if model_id == "claude-sonnet-5-5":
