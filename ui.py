@@ -38,6 +38,9 @@ QPushButton#primary:hover { background: #0070e0; }
 QPushButton#primary[listening="true"] { background: #ff453a; }
 QLabel#section { color: #6e6e73; font-size: 11px; font-weight: 600; margin-top: 4px; }
 QLabel#muted { color: #6e6e73; font-size: 12px; }
+QPushButton#icon { padding: 5px 0px; min-width: 34px; max-width: 34px; }
+QPushButton#recording { padding: 5px 0px; min-width: 34px; max-width: 34px; background: #ff453a; color: white; border: none; }
+QPushButton#icon:checked { background: #dfe9fb; border-color: #0a84ff; }
 QTextEdit#answer { font-size: 19px; padding: 12px; border: 1px solid #d0e3ff; }
 QSplitter::handle { background: transparent; height: 8px; }
 """
@@ -242,6 +245,7 @@ class Window(QWidget):
         self.s = config.load_settings()
         self.bus = Bus()
         self.lines: list[str] = []            # уся почута розмова (без нашого читання)
+        self.shooting = False                 # знімок чи кадри запису ще обробляються
         self.last_line_t = 0.0                # коли почули останню репліку
         self.pending: list[str] = []          # почуте, на що ще не відповідали
         self.lock = threading.Lock()
@@ -303,7 +307,39 @@ class Window(QWidget):
         self.setStyleSheet(STYLE)
         self.resize(640, 760)
         v = QVBoxLayout(self)
+        v.setContentsMargins(10, 8, 10, 6); v.setSpacing(5)
 
+        # головний рядок: те, що натискаєш під час розмови
+        bar = QHBoxLayout(); bar.setSpacing(6)
+        self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
+        ans = QPushButton("Відповісти"); ans.clicked.connect(self._send_input)
+        ans.setToolTip("Відповісти на почуте чи на дописане (⌘↩)")
+        snap = QPushButton("📷"); snap.clicked.connect(self._snap)
+        self.rec_btn = QPushButton("⏺"); self.rec_btn.clicked.connect(self._toggle_record)
+        area = QPushButton("▭"); area.clicked.connect(self._pick_area)
+        self.auto = self._check("авто", "auto", "Відповідати самому, щойно фраза закінчилась")
+        self.early = self._check("раніше", "early", "Відповідати ще поки питання звучить (більше запитів)")
+        self.early.toggled.connect(lambda on: setattr(self.seg, "partials", on))
+        smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
+        bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
+        for b, d in ((smaller, -2), (bigger, 2)):
+            b.clicked.connect(lambda _=False, d=d: self._font_step(d))
+        for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
+            QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
+        self.gear = QPushButton("⚙"); self.gear.setCheckable(True); self.gear.setToolTip("Налаштування")
+        for b in (snap, self.rec_btn, area, smaller, bigger, self.gear):
+            b.setObjectName("icon")
+        self.level = QLabel("○")
+        for w in (self.btn, ans, snap, self.rec_btn, area):
+            bar.addWidget(w)
+        bar.addStretch(1)
+        for w in (self.auto, self.early, smaller, bigger, self.gear, self.level):
+            bar.addWidget(w)
+        v.addLayout(bar)
+
+        # налаштування: рідко змінюються, сховані під ⚙
+        self.settings_box = QWidget()
+        sv = QVBoxLayout(self.settings_box); sv.setContentsMargins(0, 0, 0, 0); sv.setSpacing(5)
         r1 = QHBoxLayout()
         self.ctx_btn = QPushButton("Контексти…")
         self.ctx_btn.clicked.connect(self._choose_contexts)
@@ -317,8 +353,7 @@ class Window(QWidget):
                                      self._set_situation)
         for w in (self.ctx_btn, self.device, self.situation):
             r1.addWidget(w)
-        v.addLayout(r1)
-
+        sv.addLayout(r1)
         r2 = QHBoxLayout()
         self.model = self._combo(MODES, self.s["model"] if self.s["model"] in MODES else "mix",
                                  lambda k: (self._set("model", k), self.answerer.configure(model=k)))
@@ -329,50 +364,34 @@ class Window(QWidget):
         self.wmodel = self._combo({k: v[0] for k, v in WHISPER_MODELS.items()}, self.asr.key, self._set_whisper)
         for w in (self.model, self.quality, self.lang, self.wmodel):
             r2.addWidget(w)
-        v.addLayout(r2)
-
+        sv.addLayout(r2)
         r3 = QHBoxLayout()
-        self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
-        ans = QPushButton("Відповісти (⌘↩)"); ans.clicked.connect(self._send_input)
-        clr = QPushButton("Очистити"); clr.clicked.connect(self._clear)
-        self.auto = self._check("авто", "auto", "Відповідати самому, щойно фраза закінчилась")
-        self.early = self._check("раніше", "early", "Відповідати ще поки питання звучить (більше запитів)")
-        self.early.toggled.connect(lambda on: setattr(self.seg, "partials", on))
         self.vocab = self._check("словник", "vocab", "Підказувати whisper терміни з контексту (PuLP, ResNet...)")
         self.vocab.toggled.connect(lambda on: setattr(self.asr, "use_vocab", on))
         self.top = self._check("поверх", "on_top")
         self.top.toggled.connect(self._set_on_top)
-        self.level = QLabel("○")
-        smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
-        bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
-        for b, d in ((smaller, -2), (bigger, 2)):
-            b.setFixedWidth(46); b.setStyleSheet("padding: 5px 0px;"); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
-        for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
-            QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
-        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, smaller, bigger, self.level):
-            r3.addWidget(w)
-        v.addLayout(r3)
-
-        r4 = QHBoxLayout()
-        snap = QPushButton("📷 Знімок"); snap.clicked.connect(self._snap)
-        snap.setToolTip("Знімок вікна, з яким ти працюєш: відповідь врахує, що на екрані")
-        self.rec_btn = QPushButton("⏺ Запис"); self.rec_btn.clicked.connect(self._toggle_record)
-        self.rec_btn.setToolTip("Знімати вікно, поки гортаєш (до 20 с); повторне натискання зупиняє і відповідає")
-        area = QPushButton("▭ Область"); area.clicked.connect(self._pick_area)
-        area.setToolTip("Обвести частину екрана: знімок і запис братимуть лише її (дешевше й точніше)")
+        clr = QPushButton("Очистити (⌘L)"); clr.clicked.connect(self._clear)
         self.keys_hint = QLabel(); self.keys_hint.setObjectName("muted")
-        for w in (snap, self.rec_btn, area, self.keys_hint):
-            r4.addWidget(w)
-        r4.addStretch(1)
-        v.addLayout(r4)
+        for w in (self.vocab, self.top, clr, self.keys_hint):
+            r3.addWidget(w)
+        r3.addStretch(1)
+        sv.addLayout(r3)
+        self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True); self.ctx_label.setObjectName("muted")
+        sv.addWidget(self.ctx_label)
+        v.addWidget(self.settings_box)
+        self.gear.toggled.connect(lambda on: (self.settings_box.setVisible(on), self._set("show_settings", on)))
+        self.gear.setChecked(bool(self.s.get("show_settings", False)))
+        self.settings_box.setVisible(self.gear.isChecked())
 
         self.transcript = QTextEdit(readOnly=True)
-        self.transcript.setMaximumHeight(110)
+        self.transcript.setMaximumHeight(64)
         self.transcript.setFont(QFont("Menlo", 11))
+        self.transcript.setPlaceholderText("Тут з'являється почуте")
         self.partial = QLabel()
         self.partial.setStyleSheet("color:#888")
         self.partial.setWordWrap(True)
-        v.addWidget(_section("ЧУЮ")); v.addWidget(self.transcript); v.addWidget(self.partial)
+        self.partial.hide()
+        v.addWidget(self.transcript); v.addWidget(self.partial)
 
         self.input = QLineEdit()
         self.input.setPlaceholderText("Допиши питання чи уточнення і натисни Enter (порожній Enter = відповісти на почуте)")
@@ -381,26 +400,23 @@ class Window(QWidget):
 
         self.answer = QTextEdit(readOnly=True)
         self.answer.setObjectName("answer")
+        self.answer.setPlaceholderText("Тут буде відповідь: читай уголос, прочитане сіріє")
         self.history = QTextEdit(readOnly=True)
         self.history.setFont(QFont("Helvetica Neue", 13))
-        self.history.setPlaceholderText("Тут будуть попередні відповіді, найновіші зверху")
-        top, bottom = QWidget(), QWidget()
-        tl, bl = QVBoxLayout(top), QVBoxLayout(bottom)
-        tl.setContentsMargins(0, 0, 0, 0); bl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(_section("ВІДПОВІДЬ ЗАРАЗ  ·  прочитане сіріє")); tl.addWidget(self.answer)
-        bl.addWidget(_section("ПОПЕРЕДНІ")); bl.addWidget(self.history)
+        self.history.setPlaceholderText("Попередні відповіді, найновіші зверху")
         split = QSplitter(Qt.Orientation.Vertical)
-        split.addWidget(top); split.addWidget(bottom)
-        split.setSizes([400, 200])
+        split.addWidget(self.answer); split.addWidget(self.history)
+        split.setSizes([520, 140])
         v.addWidget(split, 1)
         self._font_step(0)
 
-        self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True)
-        self.limit_label = QLabel("Ліміт: з'явиться після першої відповіді")
+        foot = QHBoxLayout()
         self.status = QLabel("завантажую розпізнавання...")
-        for w in (self.ctx_label, self.limit_label, self.status):
+        self.limit_label = QLabel("")
+        for w in (self.status, self.limit_label):
             w.setObjectName("muted")
-            v.addWidget(w)
+        foot.addWidget(self.status, 1); foot.addWidget(self.limit_label)
+        v.addLayout(foot)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self._clear)
@@ -414,7 +430,12 @@ class Window(QWidget):
             for keys, fn in (("Ctrl+Shift+S", self._snap), ("Ctrl+Shift+R", self._toggle_record),
                              ("Ctrl+Shift+A", self._pick_area)):
                 QShortcut(QKeySequence(keys), self, activated=fn)
-        self.keys_hint.setText("⌃⌥S знімок · ⌃⌥R запис · ⌃⌥A область" if ok else "⌘⇧S знімок · ⌘⇧R запис · ⌘⇧A область")
+        keys = ("⌃⌥S", "⌃⌥R", "⌃⌥A") if ok else ("⌘⇧S", "⌘⇧R", "⌘⇧A")
+        self.keys_hint.setText(f"{keys[0]} знімок · {keys[1]} запис · {keys[2]} область")
+        for b, k, tip in ((snap, keys[0], "Знімок вікна, з яким ти працюєш: відповідь врахує, що на екрані"),
+                          (self.rec_btn, keys[1], "Запис, поки гортаєш (до 20 с); повторне натискання зупиняє і відповідає"),
+                          (area, keys[2], "Обвести частину екрана: знімок і запис братимуть лише її")):
+            b.setToolTip(f"{tip} ({k})")
 
     # ---------- екран
     def _screen_target(self):
@@ -445,6 +466,7 @@ class Window(QWidget):
             self.status.setText("не знайшов вікна для знімка")
             return
         self.status.setText("📷 знімаю...")
+        self.shooting = True
         q = self._heard_question()
 
         def work():
@@ -455,8 +477,9 @@ class Window(QWidget):
     def _toggle_record(self):
         if self.recorder is not None:
             rec, self.recorder = self.recorder, None
-            self.rec_btn.setText("⏺ Запис"); self.rec_btn.setObjectName(""); self._repolish(self.rec_btn)
+            self.rec_btn.setText("⏺"); self.rec_btn.setObjectName("icon"); self._repolish(self.rec_btn)
             self.status.setText("📷 обробляю кадри...")
+            self.shooting = True
             q = self._heard_question()
 
             def work():
@@ -471,7 +494,7 @@ class Window(QWidget):
             self.status.setText("не знайшов вікна для запису")
             return
         self.recorder = screen.Recorder(target, self.bus.rec_progress.emit)
-        self.rec_btn.setText("⏹ Стоп"); self.rec_btn.setObjectName("primary"); self._repolish(self.rec_btn)
+        self.rec_btn.setText("⏹"); self.rec_btn.setObjectName("recording"); self._repolish(self.rec_btn)
         self.recorder.start()
         QTimer.singleShot(int(screen.RECORD_SEC * 1000) + 300,
                           lambda r=self.recorder: self._toggle_record() if self.recorder is r else None)
@@ -492,9 +515,15 @@ class Window(QWidget):
         self.status.setText("▭ область вибрана: знімок і запис беруть лише її (⌃⌥A ще раз, щоб скинути)"
                             if rect else "область не вибрана")
 
+    def _capturing(self) -> bool:
+        return self.recorder is not None or self.shooting
+
     def _shot_ready(self, shot):
+        self.shooting = False
         if shot is None:
             self.status.setText("знімок не вдався (перевір дозвіл на запис екрана)")
+            if self.pending and self.auto.isChecked():
+                self._fire(False)  # питання, що чекало на кадри, все одно треба відповісти
             return
         self.shot = shot
         self.status.setText(f"{shot.label()} · відповідаю")
@@ -600,6 +629,8 @@ class Window(QWidget):
                                    + (f" · словник: {len(self.asr.terms)} термінів" if self.asr.terms else ""))
         else:
             self.ctx_label.setText("Контекст не вибрано: відповіді лише з загальних знань (кнопка «Контексти…»)")
+            self.status.setText("контекст не вибрано: ⚙ → Контексти…")
+        self.gear.setToolTip("Налаштування · " + self.ctx_label.text())
         self.answerer.configure(model=self.s["model"], effort=self.s["quality"],
                                 system=build_system(text, self.s.get("situation", "general")))
 
@@ -627,7 +658,7 @@ class Window(QWidget):
             self.lines.clear(); self.pending.clear()
         self.past.clear()
         self.cur_q, self.cur_a, self.read_upto = "", "", -1
-        self.transcript.clear(); self.answer.clear(); self.history.clear(); self.partial.clear()
+        self.transcript.clear(); self.answer.clear(); self.history.clear(); self._set_partial("")
         threading.Thread(target=self.answerer.restart, daemon=True).start()
 
     def _answers_for_reading(self) -> list[str]:
@@ -647,15 +678,15 @@ class Window(QWidget):
     def _on_event(self, src: str, kind: str, text: str):
         if kind in ("partial", "pause"):
             if self._check_reading(text):
-                self.partial.setText("… (читаєш відповідь)")
+                self._set_partial("… (читаєш відповідь)")
                 return
-            self.partial.setText("… " + text)
+            self._set_partial("… " + text)
             words = len(text.split())
             # після справжньої паузи фраза зі знаком питання, найімовірніше, вже повне питання: відповідаємо одразу
             asked = (kind == "pause" and text.rstrip().endswith("?") and words >= 3
                      and not _same(text, self.spec_text))
             grew = kind == "partial" and words >= 5 and words - self.spec_words >= 4 and self.spec_count < 3
-            if self.auto.isChecked() and self.early.isChecked() and (asked or grew):
+            if self.auto.isChecked() and self.early.isChecked() and (asked or grew) and not self._capturing():
                 self.spec_text, self.spec_words = text, words
                 self.spec_count += 1
                 with self.lock:
@@ -665,7 +696,7 @@ class Window(QWidget):
             return
 
         # кінець фрази
-        self.partial.clear()
+        self._set_partial("")
         spec = self.spec_text
         self.spec_text, self.spec_words, self.spec_count = "", 0, 0
         if self._check_reading(text):
@@ -687,7 +718,13 @@ class Window(QWidget):
                 return
         if len(text.split()) < 3 and "?" not in text:
             return  # "так", "угу", "добре": не витрачаємо запит
+        if self._capturing():
+            self.status.setText("питання почуто: відповім разом з кадрами, коли закінчиш запис")
+            return  # питання лишається в pending і піде разом з кадрами
         self._fire(False)
+
+    def _set_partial(self, text: str):
+        self.partial.setText(text); self.partial.setVisible(bool(text))
 
     def _history(self) -> str:
         with self.lock:
@@ -781,7 +818,7 @@ class Window(QWidget):
                 parts.append(f"{title}: {u * 100:.0f}%{when}")
         color = "#c0392b" if worst >= 0.9 else "#d68910" if worst >= 0.7 else "#555"
         self.limit_label.setStyleSheet(f"color:{color}")
-        self.limit_label.setText("Ліміт підписки · " + " · ".join(parts))
+        self.limit_label.setText("Ліміт · " + " · ".join(parts))
 
     def closeEvent(self, e):
         try:
