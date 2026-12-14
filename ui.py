@@ -309,7 +309,6 @@ class Window(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 6, 10, 6); v.setSpacing(4)
 
-        r1 = QHBoxLayout(); r1.setSpacing(6)
         self.ctx_btn = QPushButton("Контексти…")
         self.ctx_btn.clicked.connect(self._choose_contexts)
         self.device = QComboBox()
@@ -328,20 +327,7 @@ class Window(QWidget):
                                 lambda k: (self._set("language", k), setattr(self.asr, "language", k)))
         self.wmodel = self._combo({k: v[0] for k, v in WHISPER_MODELS.items()}, self.asr.key, self._set_whisper)
         self.gear = QPushButton("⚙"); self.gear.setCheckable(True); self.gear.setObjectName("icon")
-        self.gear.setToolTip("Мікрофон, якість, мова розпізнавання, модель whisper")
-        for w in (self.ctx_btn, self.situation, self.model, self.gear):
-            r1.addWidget(w)
-        v.addLayout(r1)
-
-        # рідкісні налаштування: сховані під ⚙
-        self.settings_box = QWidget()
-        r2 = QHBoxLayout(self.settings_box); r2.setContentsMargins(0, 0, 0, 0); r2.setSpacing(6)
-        for w in (self.device, self.quality, self.lang, self.wmodel):
-            r2.addWidget(w)
-        v.addWidget(self.settings_box)
-        self.gear.toggled.connect(lambda on: (self.settings_box.setVisible(on), self._set("show_settings", on)))
-        self.gear.setChecked(bool(self.s.get("show_settings", False)))
-        self.settings_box.setVisible(self.gear.isChecked())
+        self.gear.setToolTip("Налаштування: контексти, ситуація, модель, мікрофон, мова, whisper")
 
         r3 = QHBoxLayout(); r3.setSpacing(6)
         self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
@@ -361,7 +347,7 @@ class Window(QWidget):
             b.setFixedWidth(46); b.setStyleSheet("padding: 5px 0px;"); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
         for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
             QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
-        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, smaller, bigger, self.level):
+        for w in (self.btn, ans, clr, self.auto, self.early, smaller, bigger, self.gear, self.level):
             r3.addWidget(w)
         v.addLayout(r3)
 
@@ -377,6 +363,23 @@ class Window(QWidget):
             r4.addWidget(w)
         r4.addStretch(1)
         v.addLayout(r4)
+
+        # налаштування, що задаються до розмови: сховані під ⚙
+        self.settings_box = QWidget()
+        sv = QVBoxLayout(self.settings_box); sv.setContentsMargins(0, 2, 0, 2); sv.setSpacing(4)
+        for row_ws in ((self.ctx_btn, self.situation, self.model),
+                       (self.device, self.quality, self.lang, self.wmodel),
+                       (self.vocab, self.top)):
+            hl = QHBoxLayout(); hl.setSpacing(6)
+            for w in row_ws:
+                hl.addWidget(w)
+            if len(row_ws) == 2:
+                hl.addStretch(1)
+            sv.addLayout(hl)
+        v.addWidget(self.settings_box)
+        self.gear.toggled.connect(lambda on: (self.settings_box.setVisible(on), self._set("show_settings", on)))
+        self.gear.setChecked(bool(self.s.get("show_settings", False)))
+        self.settings_box.setVisible(self.gear.isChecked())
 
         self.transcript = QTextEdit(readOnly=True)
         self.transcript.setMaximumHeight(80)
