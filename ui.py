@@ -137,11 +137,23 @@ class ContextDialog(QDialog):
 
     def _add(self):
         d = QFileDialog.getExistingDirectory(self, "Папка з контекстом", str(Path.home()))
-        if d and d not in self.external:
-            self._collect()
+        if not d:
+            return
+        d = config.norm_path(d)
+        self._collect()
+        if d.startswith(str(config.CONTEXT_DIR.resolve()) + "/"):
+            d = Path(d).relative_to(config.CONTEXT_DIR.resolve()).parts[0]  # вона й так у context/
+        elif d not in self.external:
             self.external.append(d)
-            self.selected.add(d)
-            self._populate()
+        if d in self.hidden:
+            self.hidden.remove(d)  # була прибрана: повертаємо
+        self.selected.add(d)
+        self._populate()
+        for i in range(self.tree.topLevelItemCount()):  # показати й виділити додану
+            top = self.tree.topLevelItem(i)
+            if top.data(0, Qt.ItemDataRole.UserRole)[1] == d:
+                self.tree.setCurrentItem(top); top.setExpanded(True)
+                break
 
     def _current_folder(self):
         it = self.tree.currentItem()
@@ -168,7 +180,7 @@ class ContextDialog(QDialog):
         self._collect()
         if kind == "hidden":
             self.hidden.remove(key)
-        elif key in self.external:
+        elif Path(key).is_absolute():
             self.external.remove(key)  # додана ззовні: просто забути шлях
         else:
             self.hidden.append(key)  # з context/: сховати, папка лишається на диску
@@ -180,8 +192,9 @@ class ContextDialog(QDialog):
         kind, key = self._current_folder()
         if not key:
             return
-        path = Path(key) if key in self.external else config.CONTEXT_DIR / key
-        where = "Це твоя папка поза Xcod, з усіма файлами в ній." if key in self.external else "Її файли теж підуть у Кошик."
+        outside = Path(key).is_absolute()
+        path = Path(key) if outside else config.CONTEXT_DIR / key
+        where = "Це твоя папка поза Xcod, з усіма файлами в ній." if outside else "Її файли теж підуть у Кошик."
         ans = QMessageBox.question(self, "Xcod", f"Перемістити папку «{path.name}» у Кошик?\n{where}\nЇї можна буде відновити з Кошика.")
         if ans != QMessageBox.StandardButton.Yes:
             return

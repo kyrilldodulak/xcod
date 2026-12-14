@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from config import CONTEXT_DIR, which
+from config import CONTEXT_DIR, norm_path, which
 
 TEXT_EXT = {".py", ".c", ".cpp", ".h", ".hpp", ".cs", ".java", ".js", ".ts", ".tsx", ".jsx", ".go",
             ".rs", ".kt", ".swift", ".sql", ".md", ".txt", ".json", ".yaml", ".yml", ".toml",
@@ -50,7 +50,7 @@ def list_folders(external: list[str]) -> list[Folder]:
     for ext in external:
         p = Path(ext).expanduser()
         if p.is_dir():
-            folders.append(Folder(str(p), f"{p.name}  ({p.parent})", p, True, _scan(p)))
+            folders.append(Folder(norm_path(ext), f"{p.name}  ({p.parent})", p, True, _scan(p)))
     return folders
 
 

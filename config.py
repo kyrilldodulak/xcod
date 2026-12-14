@@ -61,7 +61,22 @@ def load_settings() -> dict:
             data.update(json.loads(SETTINGS_FILE.read_text()))
         except (json.JSONDecodeError, OSError):
             pass
+    # шляхи до папок в одному вигляді (без "/" в кінці, без ~), інакше одна папка рахується як дві
+    for k in ("external_folders", "hidden_folders", "contexts"):
+        out = []
+        for x in data.get(k, []):
+            x = norm_path(x)
+            if x not in out:
+                out.append(x)
+        data[k] = out
     return data
+
+
+def norm_path(x: str) -> str:
+    """Абсолютні шляхи нормалізуються; короткі імена папок з context/ лишаються як є."""
+    if "/" not in x and not x.startswith("~"):
+        return x
+    return str(Path(x).expanduser().resolve())
 
 
 def save_settings(data: dict):
