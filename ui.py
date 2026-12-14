@@ -240,6 +240,7 @@ class Window(QWidget):
         self.s = config.load_settings()
         self.bus = Bus()
         self.lines: list[str] = []            # уся почута розмова (без нашого читання)
+        self.last_line_t = 0.0                # коли почули останню репліку
         self.pending: list[str] = []          # почуте, на що ще не відповідали
         self.lock = threading.Lock()
         self.past: list[tuple[str, str]] = []  # (питання, відповідь) для історії
@@ -671,6 +672,7 @@ class Window(QWidget):
         with self.lock:
             self.lines.append(text)
             self.pending.append(text)
+            self.last_line_t = time.time()
         self._append_transcript(html.escape(text))
         if not self.auto.isChecked():
             return
@@ -699,12 +701,12 @@ class Window(QWidget):
             if self.pending:
                 latest = " ".join(self.pending)
                 self.pending.clear()
-            elif force and self.lines and not extra:
+            elif force and self.lines and not extra and (self.shot is None or time.time() - self.last_line_t < 30):
                 latest = self.lines[-1]
             elif extra:
                 latest = ""
             elif self.shot is not None:
-                latest = "(питання ще не почуте) Коротко поясни від першої особи, що показано на екрані."
+                latest = NO_QUESTION_SCREEN
             else:
                 return
             history = "\n".join(self.lines[-20:])
@@ -783,6 +785,13 @@ class Window(QWidget):
             self.answerer.close()
         finally:
             super().closeEvent(e)
+
+
+NO_QUESTION_SCREEN = (
+    "(питання ще не прозвучало, користувач лише показав екран) Якщо на екрані задача, завдання, тестове питання "
+    "чи код з помилкою, розв'яжи це: відповідь і 2-4 короткі кроки, як я пояснив би вголос. Якщо задачі немає, "
+    "одне-два речення: що це і головний висновок, без переліку деталей. Повне питання прийде пізніше, "
+    "тоді відповідай на нього з урахуванням цього екрана.")
 
 
 def _split_translation(text: str) -> tuple[str, str]:
