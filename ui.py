@@ -765,15 +765,14 @@ class Window(QWidget):
         main, trans = _split_translation(self.cur_a)
         spans = reading.word_spans(main)
         cut = spans[self.read_upto][1] if 0 <= self.read_upto < len(spans) else 0
-        read = html.escape(main[:cut]).replace("\n", "<br>")
-        rest = html.escape(main[cut:]).replace("\n", "<br>")
-        tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:{max(12, int(self.s.get("font_size", 19)) - 5)}px">{html.escape(trans).replace(chr(10), "<br>")}</div>'
+        tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:{max(12, int(self.s.get("font_size", 19)) - 5)}px">{_rich(trans)}</div>'
               if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
-                            f'<div style="margin-top:6px"><span style="color:#b0b0b0">{read}</span>{rest}</div>{tr}')
+                            f'<div style="margin-top:6px">{_rich(main, cut)}</div>{tr}')
         if cut:  # довга відповідь: тримати в полі зору місце, де читаєш
             cur = self.answer.textCursor()
-            cur.setPosition(min(len(self.cur_q) + 1 + cut, len(self.answer.toPlainText())))
+            plain_cut = cut - 2 * main[:cut].count("**")  # у показаному тексті зірочок немає
+            cur.setPosition(min(len(self.cur_q) + 1 + plain_cut, len(self.answer.toPlainText())))
             self.answer.setTextCursor(cur)
             self.answer.ensureCursorVisible()
 
@@ -781,7 +780,7 @@ class Window(QWidget):
         sb = self.history.verticalScrollBar()
         pos = sb.value()
         blocks = [f'<p style="color:#888;font-size:11px;margin:10px 0 2px 0">#{i} · {html.escape(q)}</p>'
-                  f'<p style="margin:0">{html.escape(a).replace(chr(10), "<br>")}</p>'
+                  f'<p style="margin:0">{_rich(a)}</p>'
                   for i, (q, a) in reversed(list(enumerate(self.past, 1)))]
         self.history.setHtml("<hr>".join(blocks))
         sb.setValue(pos)
@@ -846,6 +845,25 @@ def _split_translation(text: str) -> tuple[str, str]:
         if line.strip() == "---":
             return "\n".join(lines[:i]).strip(), "\n".join(lines[i + 1:]).strip()
     return text, ""
+
+
+def _rich(text: str, cut: int = 0) -> str:
+    """Текст відповіді в HTML: **ключові слова** жирним, прочитане (до cut) сірим."""
+    out, pos, bold = [], 0, False
+    for part in re.split(r"(\*\*)", text):
+        if part == "**":
+            bold = not bold
+            pos += 2
+            continue
+        for chunk, grey in ((part[:max(0, cut - pos)], True), (part[max(0, cut - pos):], False)):
+            if not chunk:
+                continue
+            h = html.escape(chunk).replace("\n", "<br>")
+            if bold:
+                h = f"<b>{h}</b>"
+            out.append(f'<span style="color:#b0b0b0">{h}</span>' if grey else h)
+        pos += len(part)
+    return "".join(out)
 
 
 def _main_part(text: str) -> str:
