@@ -320,11 +320,6 @@ class Window(QWidget):
         self.device.currentTextChanged.connect(lambda t: self._set("device", t))
         self.situation = self._combo({k: v[0] for k, v in SITUATIONS.items()}, self.s.get("situation", "general"),
                                      self._set_situation)
-        for w in (self.ctx_btn, self.device, self.situation):
-            r1.addWidget(w)
-        v.addLayout(r1)
-
-        r2 = QHBoxLayout(); r2.setSpacing(6)
         self.model = self._combo(MODES, self.s["model"] if self.s["model"] in MODES else "mix",
                                  lambda k: (self._set("model", k), self.answerer.configure(model=k)))
         self.quality = self._combo({"low": "швидко", "medium": "ретельніше"}, self.s["quality"],
@@ -332,9 +327,21 @@ class Window(QWidget):
         self.lang = self._combo(LANGUAGES, self.s["language"],
                                 lambda k: (self._set("language", k), setattr(self.asr, "language", k)))
         self.wmodel = self._combo({k: v[0] for k, v in WHISPER_MODELS.items()}, self.asr.key, self._set_whisper)
-        for w in (self.model, self.quality, self.lang, self.wmodel):
+        self.gear = QPushButton("⚙"); self.gear.setCheckable(True); self.gear.setObjectName("icon")
+        self.gear.setToolTip("Мікрофон, якість, мова розпізнавання, модель whisper")
+        for w in (self.ctx_btn, self.situation, self.model, self.gear):
+            r1.addWidget(w)
+        v.addLayout(r1)
+
+        # рідкісні налаштування: сховані під ⚙
+        self.settings_box = QWidget()
+        r2 = QHBoxLayout(self.settings_box); r2.setContentsMargins(0, 0, 0, 0); r2.setSpacing(6)
+        for w in (self.device, self.quality, self.lang, self.wmodel):
             r2.addWidget(w)
-        v.addLayout(r2)
+        v.addWidget(self.settings_box)
+        self.gear.toggled.connect(lambda on: (self.settings_box.setVisible(on), self._set("show_settings", on)))
+        self.gear.setChecked(bool(self.s.get("show_settings", False)))
+        self.settings_box.setVisible(self.gear.isChecked())
 
         r3 = QHBoxLayout(); r3.setSpacing(6)
         self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
