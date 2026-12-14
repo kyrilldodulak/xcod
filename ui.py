@@ -58,6 +58,7 @@ class ContextDialog(QDialog):
         self.resize(640, 480)
         self.settings = settings
         self.external = list(settings["external_folders"])
+        self.hidden = list(settings.get("hidden_folders", []))
         v = QVBoxLayout(self)
         v.addWidget(QLabel("Галочками вибери папки й файли, які модель бачитиме. Менше контексту = швидше і менше ліміту."))
         self.tree = QTreeWidget()
@@ -69,12 +70,19 @@ class ContextDialog(QDialog):
         v.addWidget(self.total)
         row = QHBoxLayout()
         add = QPushButton("Додати папку…"); add.clicked.connect(self._add)
-        rem = QPushButton("Прибрати вибрану папку"); rem.clicked.connect(self._remove)
+        self.rem = QPushButton("Прибрати з Xcod"); self.rem.clicked.connect(self._remove)
+        self.rem.setToolTip("Папка зникне зі списку, файли на диску лишаться")
+        dele = QPushButton("Видалити в Кошик…"); dele.clicked.connect(self._delete)
+        dele.setToolTip("Перемістити саму папку з файлами в Кошик (можна відновити)")
         opn = QPushButton("Відкрити context/ у Finder")
         opn.clicked.connect(lambda: subprocess.run(["open", str(config.CONTEXT_DIR)]))
-        for b in (add, rem, opn):
+        for b in (add, self.rem, dele, opn):
             row.addWidget(b)
         v.addLayout(row)
+        self.show_hidden = QCheckBox("показати прибрані")
+        self.show_hidden.toggled.connect(lambda _: (self._collect(), self._populate()))
+        v.addWidget(self.show_hidden)
+        self.tree.currentItemChanged.connect(lambda *_: self._update_rem())
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
         v.addWidget(bb)
@@ -86,7 +94,15 @@ class ContextDialog(QDialog):
         self.tree.blockSignals(True)
         self.tree.clear()
         for f in ctx.list_folders(self.external):
-            top = QTreeWidgetItem([("📁 " if not f.external else "🔗 ") + f.name, ""])
+            hid = f.key in self.hidden
+            if hid and not self.show_hidden.isChecked():
+                continue
+            icon = "🙈 " if hid else ("📁 " if not f.external else "🔗 ")
+            top = QTreeWidgetItem([icon + f.name + ("  (прибрана)" if hid else ""), ""])
+            if hid:
+                top.setData(0, Qt.ItemDataRole.UserRole, ("hidden", f.key))
+                self.tree.addTopLevelItem(top)
+                continue
             top.setData(0, Qt.ItemDataRole.UserRole, ("folder", f.key))
             top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
             for p in f.files:
@@ -127,28 +143,58 @@ class ContextDialog(QDialog):
             self.selected.add(d)
             self._populate()
 
-    def _remove(self):
+    def _current_folder(self):
         it = self.tree.currentItem()
         while it and it.parent():
             it = it.parent()
         if not it:
-            self.total.setText("Спершу клацни на папку в списку, потім «Прибрати вибрану папку».")
+            self.total.setText("Спершу клацни на папку в списку.")
+            return None, None
+        kind, key = it.data(0, Qt.ItemDataRole.UserRole)[:2]
+        return kind, key
+
+    def _update_rem(self):
+        it = self.tree.currentItem()
+        while it and it.parent():
+            it = it.parent()
+        hid = bool(it) and it.data(0, Qt.ItemDataRole.UserRole)[0] == "hidden"
+        self.rem.setText("Повернути в Xcod" if hid else "Прибрати з Xcod")
+
+    def _remove(self):
+        """Прибрати зі списку Xcod (файли на диску не чіпаються) або повернути прибрану."""
+        kind, key = self._current_folder()
+        if not key:
             return
-        key = it.data(0, Qt.ItemDataRole.UserRole)[1]
         self._collect()
-        if key in self.external:  # додана ззовні: лише прибрати зі списку, файли лишаються на місці
-            self.external.remove(key)
-        else:  # папка всередині context/: у Кошик (можна відновити)
-            path = config.CONTEXT_DIR / key
-            ans = QMessageBox.question(self, "Xcod", f"Перемістити папку «{key}» у Кошик?\nЇї можна буде відновити з Кошика.")
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-            from Foundation import NSURL, NSFileManager
-            ok, _, err = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
-                NSURL.fileURLWithPath_(str(path)), None, None)
-            if not ok:
-                QMessageBox.warning(self, "Xcod", f"Не вдалося: {err}")
-                return
+        if kind == "hidden":
+            self.hidden.remove(key)
+        elif key in self.external:
+            self.external.remove(key)  # додана ззовні: просто забути шлях
+        else:
+            self.hidden.append(key)  # з context/: сховати, папка лишається на диску
+        self.selected.discard(key)
+        self._populate()
+
+    def _delete(self):
+        """Перемістити саму папку в Кошик."""
+        kind, key = self._current_folder()
+        if not key:
+            return
+        path = Path(key) if key in self.external else config.CONTEXT_DIR / key
+        where = "Це твоя папка поза Xcod, з усіма файлами в ній." if key in self.external else "Її файли теж підуть у Кошик."
+        ans = QMessageBox.question(self, "Xcod", f"Перемістити папку «{path.name}» у Кошик?\n{where}\nЇї можна буде відновити з Кошика.")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        from Foundation import NSURL, NSFileManager
+        ok, _, err = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
+            NSURL.fileURLWithPath_(str(path)), None, None)
+        if not ok:
+            QMessageBox.warning(self, "Xcod", f"Не вдалося: {err}")
+            return
+        self._collect()
+        for lst in (self.external, self.hidden):
+            if key in lst:
+                lst.remove(key)
         self.selected.discard(key)
         self._populate()
 
@@ -167,7 +213,7 @@ class ContextDialog(QDialog):
 
     def result_settings(self):
         self._collect()
-        return sorted(self.selected), sorted(self.excluded), self.external
+        return sorted(self.selected), sorted(self.excluded), self.external, self.hidden
 
 
 # ---------------------------------------------------------------- головне вікно
@@ -391,8 +437,8 @@ class Window(QWidget):
     def _choose_contexts(self):
         d = ContextDialog(self, self.s)
         if d.exec():
-            sel, exc, ext = d.result_settings()
-            self.s.update(contexts=sel, excluded_files=exc, external_folders=ext)
+            sel, exc, ext, hid = d.result_settings()
+            self.s.update(contexts=sel, excluded_files=exc, external_folders=ext, hidden_folders=hid)
             config.save_settings(self.s)
             self._apply_context()
 
