@@ -53,6 +53,14 @@ SITUATIONS = {
 }
 
 CLI_MODELS = {"sonnet": ("Sonnet", "claude-sonnet-5-5"), "haiku": ("Haiku (швидше)", "claude-haiku-5-5")}
+# режими у вікні; "mix": ранні здогадки (поки питання ще звучить) на Haiku, усе інше на Sonnet
+MODES = {"mix": "Мікс: здогадки Haiku, відповіді Sonnet", "sonnet": "Лише Sonnet", "haiku": "Лише Haiku (найдешевше)"}
+
+
+def model_for(mode: str, partial: bool) -> str:
+    if mode == "mix":
+        return "haiku" if partial else "sonnet"
+    return mode if mode in CLI_MODELS else "sonnet"
 
 
 def build_system(context: str, situation: str) -> str:
@@ -140,6 +148,7 @@ class CliAnswerer:
         self.wlock = threading.Lock()
         self.inflight: collections.deque = collections.deque()
         self.next = None
+        self.cost, self.n_req = 0.0, 0
 
     def configure(self, model=None, effort=None, system=None):
         changed = False
@@ -223,6 +232,26 @@ class CliAnswerer:
                 self.ev.status("claude CLI впав, перезапускаю...")
                 self._restart_locked()
 
+    def cancel(self):
+        """Відкинути поточну відповідь (її замінить відповідь іншої моделі)."""
+        with self.wlock:
+            self.gen += 1
+            self.next = None
+            if self.inflight and self.proc is not None and self.proc.poll() is None:
+                try:
+                    self._write({"type": "control_request", "request_id": f"cancel{self.gen}",
+                                 "request": {"subtype": "interrupt"}})
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+    def busy_with_screen(self) -> bool:
+        with self.wlock:
+            return any(r.get("screen") for r in self.inflight) or bool(self.next and self.next.get("screen"))
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
     def _limits(self, info: dict):
         wins = info.get("unifiedWindows") or {}
         out = {}
@@ -246,6 +275,8 @@ class CliAnswerer:
                 self._limits(e.get("rate_limit_info") or {})
                 continue
             if ty == "result":
+                self.cost += float(e.get("total_cost_usd") or 0)  # API-еквівалент, для порівняння режимів
+                self.n_req += 1
                 with self.wlock:
                     if proc is not self.proc:
                         return
@@ -285,6 +316,54 @@ class CliAnswerer:
             self.ev.status("claude CLI завершився, перезапущу при наступному питанні")
 
 
+class Router:
+    """Обирає модель під запит. "sonnet"/"haiku": один процес CLI. "mix": два процеси, Haiku для ранніх
+    здогадок (їх зазвичай замінює відповідь на повне питання), Sonnet для всього, що читають уголос остаточно."""
+
+    def __init__(self, ev: Events):
+        self.main = CliAnswerer(ev)          # Sonnet (або Haiku в режимі "лише Haiku")
+        self.fast: CliAnswerer | None = None  # Haiku для здогадок у міксі
+        self.ev = ev
+        self.mode, self.effort, self.system = "mix", "low", SYSTEM_BASE
+        self.last_partial_fast = False       # остання показана відповідь була здогадкою Haiku
+
+    def configure(self, model=None, effort=None, system=None):
+        self.mode = model or self.mode
+        self.effort = effort or self.effort
+        self.system = system or self.system
+        self.main.configure(model=model_for(self.mode, False), effort=self.effort, system=self.system)
+        if self.mode == "mix":
+            if self.fast is None:
+                self.fast = CliAnswerer(self.ev)
+            self.fast.configure(model="haiku", effort="low", system=self.system)
+        elif self.fast is not None:
+            self.fast.close()
+            self.fast = None
+
+    def restart(self):
+        for a in (self.main, self.fast):
+            if a is not None:
+                a.restart()
+
+    def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = "",
+            screen=None):
+        if self.mode == "mix" and self.fast is not None:
+            if partial:
+                if self.main.busy_with_screen():
+                    return  # відповідь з екраном не перебиваємо здогадкою
+                self.main.cancel()
+                self.last_partial_fast = True
+                return self.fast.ask(latest, force, extra, True, history)
+            self.fast.cancel()
+            self.last_partial_fast = False
+        return self.main.ask(latest, force, extra, partial, history, screen=screen)
+
+    def close(self):
+        for a in (self.main, self.fast):
+            if a is not None:
+                a.close()
+
+
 class ApiAnswerer:
     """Запасний шлях, якщо в .env є ANTHROPIC_API_KEY (платно за токени)."""
 
@@ -305,6 +384,9 @@ class ApiAnswerer:
     def restart(self):
         self.history.clear()
 
+    def close(self):
+        pass
+
     def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = "",
             screen=None):
         self.gen += 1
@@ -312,7 +394,8 @@ class ApiAnswerer:
                          daemon=True).start()
 
     def _run(self, gen, latest, force, extra, partial, history, screen=None):
-        model_id = CLI_MODELS[self.model][1]
+        model_id = CLI_MODELS[model_for(self.model, partial)][1]
+        self.last_partial_fast = self.model == "mix" and partial
         images = screen.images if screen else None
         user = make_content(f"Попередня розмова:\n{history or '(немає)'}\n\n" + build_prompt(
             latest, extra, force, partial, screen.text if screen else "", len(images or [])), images)

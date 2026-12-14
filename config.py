@@ -19,7 +19,7 @@ DEFAULTS = {
     "excluded_files": [],    # вимкнені файли всередині вибраних папок (абсолютні шляхи)
     "hidden_folders": [],  # папки з context/, прибрані зі списку (на диску лишаються)
     "external_folders": [],  # папки поза context/, додані кнопкою
-    "model": "sonnet",
+    "model": "mix",
     "quality": "low",        # effort: low = швидко, medium = ретельніше
     "language": "uk",
     "whisper": "turbo",

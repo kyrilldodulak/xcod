@@ -20,7 +20,7 @@ import reading
 import screen
 from asr import LANGUAGES, WHISPER_MODELS, Whisper
 from audio import MicSource, Segmenter, input_devices
-from llm import CLI_MODELS, SITUATIONS, ApiAnswerer, CliAnswerer, Events, build_system
+from llm import MODES, SITUATIONS, ApiAnswerer, Events, Router, build_system
 
 BIG_CONTEXT = 150_000  # токенів: більше вже помітно повільніше і їсть ліміт
 
@@ -257,7 +257,7 @@ class Window(QWidget):
         ev = Events(self.bus.answer_start.emit, self.bus.answer_delta.emit, self.bus.answer_done.emit,
                     self.bus.status.emit, self.bus.limits.emit)
         import os
-        self.answerer = ApiAnswerer(ev) if os.environ.get("ANTHROPIC_API_KEY") else CliAnswerer(ev)
+        self.answerer = ApiAnswerer(ev) if os.environ.get("ANTHROPIC_API_KEY") else Router(ev)
         self.seg = Segmenter("mic", self.asr, self.bus.event.emit, self.bus.level.emit, self.bus.status.emit)
         self.seg.partials = self.s["early"]
         self.mic = MicSource(self.seg)
@@ -317,7 +317,7 @@ class Window(QWidget):
         v.addLayout(r1)
 
         r2 = QHBoxLayout()
-        self.model = self._combo({k: v[0] for k, v in CLI_MODELS.items()}, self.s["model"],
+        self.model = self._combo(MODES, self.s["model"] if self.s["model"] in MODES else "mix",
                                  lambda k: (self._set("model", k), self.answerer.configure(model=k)))
         self.quality = self._combo({"low": "швидко", "medium": "ретельніше"}, self.s["quality"],
                                    lambda k: (self._set("quality", k), self.answerer.configure(effort=k)))
@@ -675,9 +675,12 @@ class Window(QWidget):
         if not self.auto.isChecked():
             return
         if spec and _same(spec, text):
-            with self.lock:
-                self.pending.clear()  # рання відповідь уже була саме на цей текст
-            return
+            # рання відповідь уже була саме на цей текст. У міксі її дав Haiku: остаточну дає Sonnet,
+            # якщо ти ще не почав її читати (інакше текст підмінився б під очима)
+            if not (getattr(self.answerer, "last_partial_fast", False) and self.read_upto < 2):
+                with self.lock:
+                    self.pending.clear()
+                return
         if len(text.split()) < 3 and "?" not in text:
             return  # "так", "угу", "добре": не витрачаємо запит
         self._fire(False)
@@ -777,8 +780,7 @@ class Window(QWidget):
     def closeEvent(self, e):
         try:
             self.mic.stop()
-            if isinstance(self.answerer, CliAnswerer) and self.answerer.proc:
-                self.answerer.proc.kill()
+            self.answerer.close()
         finally:
             super().closeEvent(e)
 
