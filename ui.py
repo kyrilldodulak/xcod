@@ -768,11 +768,10 @@ class Window(QWidget):
         tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:{max(12, int(self.s.get("font_size", 19)) - 5)}px">{_rich(trans)}</div>'
               if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
-                            f'<div style="margin-top:6px">{_rich(main, cut)}</div>{tr}')
+                            f'<div style="margin-top:6px">{_rich(main, cut, _first_sentence_end(main))}</div>{tr}')
         if cut:  # довга відповідь: тримати в полі зору місце, де читаєш
             cur = self.answer.textCursor()
-            plain_cut = cut - 2 * main[:cut].count("**")  # у показаному тексті зірочок немає
-            cur.setPosition(min(len(self.cur_q) + 1 + plain_cut, len(self.answer.toPlainText())))
+            cur.setPosition(min(len(self.cur_q) + 1 + cut, len(self.answer.toPlainText())))
             self.answer.setTextCursor(cur)
             self.answer.ensureCursorVisible()
 
@@ -847,22 +846,24 @@ def _split_translation(text: str) -> tuple[str, str]:
     return text, ""
 
 
-def _rich(text: str, cut: int = 0) -> str:
-    """Текст відповіді в HTML: **ключові слова** жирним, прочитане (до cut) сірим."""
-    out, pos, bold = [], 0, False
-    for part in re.split(r"(\*\*)", text):
-        if part == "**":
-            bold = not bold
-            pos += 2
-            continue
-        for chunk, grey in ((part[:max(0, cut - pos)], True), (part[max(0, cut - pos):], False)):
-            if not chunk:
-                continue
-            h = html.escape(chunk).replace("\n", "<br>")
-            if bold:
-                h = f"<b>{h}</b>"
-            out.append(f'<span style="color:#b0b0b0">{h}</span>' if grey else h)
-        pos += len(part)
+_SENT_END = re.compile(r"[.!?…](?=\s|$)")
+
+
+def _first_sentence_end(text: str) -> int:
+    """Кінець першого речення (головна відповідь). Поки речення ще пишеться, увесь текст."""
+    m = _SENT_END.search(text, 12)
+    return m.end() if m else len(text)
+
+
+def _rich(text: str, cut: int = 0, bold_end: int = 0) -> str:
+    """Текст відповіді в HTML: перше речення (до bold_end) жирним, прочитане (до cut) сірим."""
+    marks = sorted({0, len(text), min(max(cut, 0), len(text)), min(max(bold_end, 0), len(text))})
+    out = []
+    for a, b in zip(marks, marks[1:]):
+        h = html.escape(text[a:b]).replace("\n", "<br>")
+        if a < bold_end:
+            h = f"<b>{h}</b>"
+        out.append(f'<span style="color:#b0b0b0">{h}</span>' if a < cut else h)
     return "".join(out)
 
 
