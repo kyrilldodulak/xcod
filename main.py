@@ -51,7 +51,9 @@ def main():
         c = server.nextPendingConnection()
         if c:
             c.close()
-        w.showNormal(); w.raise_(); w.activateWindow()
+        if w.isMinimized():  # showNormal() викинув би вікно з повного екрана
+            w.showNormal()
+        w.raise_(); w.activateWindow()
 
     server.newConnection.connect(raise_window)
     w.show()

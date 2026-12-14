@@ -6,7 +6,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -230,7 +230,6 @@ class Window(QWidget):
         self.setObjectName("Window")
         self.setStyleSheet(STYLE)
         self.resize(640, 760)
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.s["on_top"])
         v = QVBoxLayout(self)
 
         r1 = QHBoxLayout()
@@ -350,8 +349,30 @@ class Window(QWidget):
             self._render_answer(); self._render_history()
 
     def _set_on_top(self, on):
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-        self.show()
+        self._apply_level()
+
+    def _apply_level(self):
+        """«поверх» через рівень NSWindow, а не прапорець Qt: прапорець перестворює вікно і робить його
+        плаваючим, а macOS викидає такі вікна з повного екрана і Split View. На повному екрані рівень звичайний."""
+        on = self.top.isChecked() and not self.isFullScreen()
+        try:
+            import objc
+            nsw = objc.objc_object(c_void_p=int(self.winId())).window()
+            nsw.setLevel_(3 if on else 0)  # NSFloatingWindowLevel / NSNormalWindowLevel
+            nsw.setCollectionBehavior_(nsw.collectionBehavior() | (1 << 7))  # FullScreenPrimary
+        except Exception:  # не macOS або немає pyobjc
+            if self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint != on:
+                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+                self.show()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self._apply_level)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.Type.WindowStateChange:
+            QTimer.singleShot(0, self._apply_level)
 
     def _set_whisper(self, key):
         self._set("whisper", key)
