@@ -14,6 +14,7 @@ SYSTEM_BASE = """Ти суфлер у живій усній розмові. Ти
 
 Якою має бути відповідь:
 - Пряма мова від першої особи ("я зробив", "у моїй роботі"), без звертань до користувача на кшталт "скажи, що".
+- Ніколи не коментуй питання чи розпізнавання ("мається на увазі", "прямо не згадується, тому", "я б відповів так"): якщо слово почуте криво, мовчки відповідай на найімовірніше питання з теми матеріалів.
 - Перше речення відповідає на питання прямо: так чи ні, число, назва, суть. Без підводки.
 - Далі лише те, без чого відповідь неясна: одна причина або як це працює, і один конкретний факт з матеріалів (число, назва, рішення), якщо він є.
 - Довжина рівно така, щоб чітко й вичерпно відповісти саме на це питання, і ні слова більше:
@@ -75,7 +76,7 @@ def build_system(context: str, situation: str) -> str:
 
 
 def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
-                 screen_text: str = "", n_images: int = 0) -> str:
+                 screen_text: str = "", n_images: int = 0, cautious: bool = False) -> str:
     parts = []
     if n_images:
         parts.append(f"До питання додано {n_images} кадр(и) з екрана користувача в порядку часу (він міг гортати). "
@@ -90,7 +91,13 @@ def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
                      f"{latest}\n"
                      "Якщо вже зрозуміло, про що питають, одразу пиши саму відповідь на ймовірне питання: "
                      "без коментарів про те, що репліка неповна, без повторення чи цитування питання. "
-                     "Якщо ще незрозуміло, відповідай SKIP.")
+                     + ("Якщо ключове слово обірване, дивне чи не з теми матеріалів, відповідай SKIP: "
+                        "за секунду прийде повне питання. "
+                        if cautious else
+                        "Обірване чи дивне слово це, найімовірніше, помилка розпізнавання: вгадуй найближчий за "
+                        "звучанням термін з матеріалів і теми розмови, а не побутове значення, і мовчки відповідай на "
+                        "виправлене питання: не пиши, що вгадував чи що мається на увазі. ")
+                     + "Якщо ще незрозуміло, відповідай SKIP.")
     elif latest:
         parts.append(f"Нова репліка з мікрофона:\n{latest}")
     if extra:
@@ -212,7 +219,7 @@ class CliAnswerer:
         images = screen.images if screen else None
         req = {"gen": self.gen, "screen": bool(screen), "screen_obj": screen, "images": images,
                "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
-                                      len(images or [])),
+                                      n_images=len(images or []), cautious=self.model == "haiku"),
                "label": " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "")
                         + (f"  ·  {screen.label()}" if screen else ""),
                "skip": _SkipFilter(), "text": ""}
