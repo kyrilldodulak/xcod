@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 import config
 import llm
 import context as ctx
+import macos_overlay
 import reading
 import screen
 from asr import LANGUAGES, WHISPER_MODELS, Whisper
@@ -60,6 +61,12 @@ class Bus(QObject):
 
 # ---------------------------------------------------------------- вибір контекстів
 class ContextDialog(QDialog):
+    def showEvent(self, e):
+        super().showEvent(e)
+        # діалог теж поверх, інакше відкривається на іншому робочому столі чи під чужим повним екраном
+        QTimer.singleShot(0, lambda: self.isVisible() and macos_overlay.apply(
+            self, bool(self.settings.get("on_top")), policy=False))
+
     def __init__(self, parent, settings: dict):
         super().__init__(parent)
         self.setWindowTitle("Xcod · контексти")
@@ -424,6 +431,8 @@ class Window(QWidget):
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self._clear)
+        # без іконки в Dock («поверх») у Xcod немає меню, тож ⌘Q окремо
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Quit), self, activated=QApplication.quit)
         QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=self._copy_code)
         # знімок / запис / область: глобально ⌃⌥S / ⌃⌥R / ⌃⌥A (працюють і коли активний Zoom чи браузер)
         self.hotkeys = screen.GlobalHotkeys()
@@ -599,18 +608,16 @@ class Window(QWidget):
 
     def _set_on_top(self, on):
         self._apply_level()
+        self.raise_()
+        self.activateWindow()  # зміна типу застосунку (accessory/звичайний) знімає фокус
 
     def _apply_level(self):
-        """«поверх» через рівень NSWindow, а не прапорець Qt: прапорець перестворює вікно і робить його
-        плаваючим, а macOS викидає такі вікна з повного екрана і Split View. На повному екрані рівень звичайний."""
+        """«поверх» через NSWindow, а не прапорець Qt (той перестворює вікно). Увімкнено: на всіх робочих
+        столах і над чужим повним екраном, без іконки в Dock. Вимкнено або Xcod сам на весь екран:
+        звичайне вікно, яке можна розгорнути чи поставити в Split View."""
         on = self.top.isChecked() and not self.isFullScreen()
-        try:
-            import objc
-            nsw = objc.objc_object(c_void_p=int(self.winId())).window()
-            nsw.setLevel_(3 if on else 0)  # NSFloatingWindowLevel / NSNormalWindowLevel
-            nsw.setCollectionBehavior_(nsw.collectionBehavior() | (1 << 7))  # FullScreenPrimary
-        except Exception:  # не macOS або немає pyobjc
-            if self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint != on:
+        if not macos_overlay.apply(self, on):  # не macOS або немає pyobjc
+            if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint) != on:
                 self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
                 self.show()
 

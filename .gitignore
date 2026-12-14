@@ -11,3 +11,6 @@ build/
 # контексти особисті (і чужі), у репо лише пояснення
 context/*
 !context/README.md
+.claude/settings.local.json
+# локальні папки, не для репо
+антон/

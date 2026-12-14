@@ -9,6 +9,7 @@ import os  # noqa: E402
 os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.imageio.warning=false")  # libpng iCCP засмічує лог
 config.load_dotenv()
 
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QIcon  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
@@ -31,6 +32,8 @@ def main():
     _macos_name()
     app = QApplication(sys.argv)
     app.setApplicationName("Xcod")
+    # курсор завжди звичайна стрілка: над полями, кнопками, списками й роздільником (ідея Антона)
+    app.setOverrideCursor(Qt.CursorShape.ArrowCursor)
     icon = config.ROOT / "macos" / "icon.png"
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
