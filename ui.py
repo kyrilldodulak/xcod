@@ -779,7 +779,7 @@ class Window(QWidget):
         tr = (f'<div style="margin-top:10px;color:#8a8a8e;font-size:{max(12, int(self.s.get("font_size", 19)) - 5)}px">{_rich(trans)}</div>'
               if trans else "")
         self.answer.setHtml(f'<div style="color:#888;font-size:12px">{html.escape(self.cur_q)}</div>'
-                            f'<div style="margin-top:6px">{_rich(main, cut, _first_sentence_end(main))}</div>{tr}')
+                            f'<div style="margin-top:6px">{_rich(main, cut, _first_sentence_end(main), max(13, int(self.s.get("font_size", 19)) - 4))}</div>{tr}')
         if cut:  # довга відповідь: тримати в полі зору місце, де читаєш
             cur = self.answer.textCursor()
             cur.setPosition(min(len(self.cur_q) + 1 + cut, len(self.answer.toPlainText())))
@@ -887,7 +887,7 @@ _SENT_END = re.compile(r"[.!?…](?=\s|$)")
 
 _FENCE = re.compile(r"```[^\n`]*\n?(.*?)(?:```|$)", re.DOTALL)
 _PRE = ("<pre style=\"font-family:Menlo;font-size:13px;background:#f3f3f6;color:#1d1d1f;"
-        "border-radius:6px;padding:8px;margin:6px 0\">{}</pre>")
+        "border-radius:6px;padding:8px;margin:4px 0\">{}</pre>")
 
 
 def _first_sentence_end(text: str) -> int:
@@ -913,17 +913,33 @@ def _plain(text: str, cut: int, bold_end: int, base: int) -> str:
     return "".join(out)
 
 
-def _rich(text: str, cut: int = 0, bold_end: int = 0) -> str:
-    """Текст відповіді в HTML: перше речення жирним, прочитане (до cut) сірим, код блоком моноширинним."""
-    out, pos = [], 0
+_STEP = '<div style="margin-top:12px;color:#0a5bd3;font-weight:600">{n}. {t}</div>'
+
+
+def _rich(text: str, cut: int = 0, bold_end: int = 0, code_px: int = 15) -> str:
+    """Текст відповіді в HTML: перше речення жирним, прочитане (до cut) сірим, код блоком моноширинним.
+    Рядок перед кожним блоком коду це крок лайвкодингу «що кажу»: номер і синій колір, щоб не губитися."""
+    out, pos, step = [], 0, 0
+    pre = _PRE.replace("font-size:13px", f"font-size:{code_px}px")
     for m in _FENCE.finditer(text):
-        out.append(_plain(text[pos:m.start()].rstrip("\n"), cut, bold_end, pos))
+        seg = text[pos:m.start()].rstrip("\n")
+        nl = seg.rfind("\n")
+        say = seg[nl + 1:]
+        if m.group(1).strip() and say.strip() and (nl >= 0 or step > 0 or pos > 0):
+            step += 1
+            out.append(_plain(seg[:max(nl, 0)].rstrip("\n"), cut, bold_end, pos))
+            out.append(_STEP.format(n=step, t=_plain(say.strip(), cut, bold_end, pos + nl + 1)))
+        else:
+            out.append(_plain(seg, cut, bold_end, pos))
         if m.group(1).strip():
-            out.append(_PRE.format(html.escape(m.group(1).rstrip("\n"))))
+            out.append(pre.format(html.escape(m.group(1).rstrip("\n"))))
         pos = m.end()
         while pos < len(text) and text[pos] == "\n":  # порожні рядки навколо коду дає вже сам блок
             pos += 1
-    out.append(_plain(text[pos:], cut, bold_end, pos))
+    tail = text[pos:]
+    if step and tail.strip():
+        out.append('<div style="margin-top:12px"></div>')
+    out.append(_plain(tail, cut, bold_end, pos))
     return "".join(out)
 
 
