@@ -36,7 +36,7 @@ QPushButton:hover { background: #ececf0; }
 QPushButton#primary { background: #0a84ff; color: white; border: none; font-weight: 600; padding: 6px 16px; }
 QPushButton#primary:hover { background: #0070e0; }
 QPushButton#primary[listening="true"] { background: #ff453a; }
-QLabel#section { color: #6e6e73; font-size: 11px; font-weight: 600; margin-top: 4px; }
+QLabel#section { color: #6e6e73; font-size: 11px; font-weight: 600; margin-top: 1px; }
 QLabel#muted { color: #6e6e73; font-size: 12px; }
 QPushButton#icon { padding: 5px 0px; min-width: 34px; max-width: 34px; }
 QPushButton#recording { padding: 5px 0px; min-width: 34px; max-width: 34px; background: #ff453a; color: white; border: none; }
@@ -307,40 +307,9 @@ class Window(QWidget):
         self.setStyleSheet(STYLE)
         self.resize(640, 760)
         v = QVBoxLayout(self)
-        v.setContentsMargins(10, 8, 10, 6); v.setSpacing(5)
+        v.setContentsMargins(10, 6, 10, 6); v.setSpacing(4)
 
-        # головний рядок: те, що натискаєш під час розмови
-        bar = QHBoxLayout(); bar.setSpacing(6)
-        self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
-        ans = QPushButton("Відповісти"); ans.clicked.connect(self._send_input)
-        ans.setToolTip("Відповісти на почуте чи на дописане (⌘↩)")
-        snap = QPushButton("📷"); snap.clicked.connect(self._snap)
-        self.rec_btn = QPushButton("⏺"); self.rec_btn.clicked.connect(self._toggle_record)
-        area = QPushButton("▭"); area.clicked.connect(self._pick_area)
-        self.auto = self._check("авто", "auto", "Відповідати самому, щойно фраза закінчилась")
-        self.early = self._check("раніше", "early", "Відповідати ще поки питання звучить (більше запитів)")
-        self.early.toggled.connect(lambda on: setattr(self.seg, "partials", on))
-        smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
-        bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
-        for b, d in ((smaller, -2), (bigger, 2)):
-            b.clicked.connect(lambda _=False, d=d: self._font_step(d))
-        for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
-            QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
-        self.gear = QPushButton("⚙"); self.gear.setCheckable(True); self.gear.setToolTip("Налаштування")
-        for b in (snap, self.rec_btn, area, smaller, bigger, self.gear):
-            b.setObjectName("icon")
-        self.level = QLabel("○")
-        for w in (self.btn, ans, snap, self.rec_btn, area):
-            bar.addWidget(w)
-        bar.addStretch(1)
-        for w in (self.auto, self.early, smaller, bigger, self.gear, self.level):
-            bar.addWidget(w)
-        v.addLayout(bar)
-
-        # налаштування: рідко змінюються, сховані під ⚙
-        self.settings_box = QWidget()
-        sv = QVBoxLayout(self.settings_box); sv.setContentsMargins(0, 0, 0, 0); sv.setSpacing(5)
-        r1 = QHBoxLayout()
+        r1 = QHBoxLayout(); r1.setSpacing(6)
         self.ctx_btn = QPushButton("Контексти…")
         self.ctx_btn.clicked.connect(self._choose_contexts)
         self.device = QComboBox()
@@ -353,8 +322,9 @@ class Window(QWidget):
                                      self._set_situation)
         for w in (self.ctx_btn, self.device, self.situation):
             r1.addWidget(w)
-        sv.addLayout(r1)
-        r2 = QHBoxLayout()
+        v.addLayout(r1)
+
+        r2 = QHBoxLayout(); r2.setSpacing(6)
         self.model = self._combo(MODES, self.s["model"] if self.s["model"] in MODES else "mix",
                                  lambda k: (self._set("model", k), self.answerer.configure(model=k)))
         self.quality = self._combo({"low": "швидко", "medium": "ретельніше"}, self.s["quality"],
@@ -364,34 +334,51 @@ class Window(QWidget):
         self.wmodel = self._combo({k: v[0] for k, v in WHISPER_MODELS.items()}, self.asr.key, self._set_whisper)
         for w in (self.model, self.quality, self.lang, self.wmodel):
             r2.addWidget(w)
-        sv.addLayout(r2)
-        r3 = QHBoxLayout()
+        v.addLayout(r2)
+
+        r3 = QHBoxLayout(); r3.setSpacing(6)
+        self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
+        ans = QPushButton("Відповісти (⌘↩)"); ans.clicked.connect(self._send_input)
+        clr = QPushButton("Очистити"); clr.clicked.connect(self._clear)
+        self.auto = self._check("авто", "auto", "Відповідати самому, щойно фраза закінчилась")
+        self.early = self._check("раніше", "early", "Відповідати ще поки питання звучить (більше запитів)")
+        self.early.toggled.connect(lambda on: setattr(self.seg, "partials", on))
         self.vocab = self._check("словник", "vocab", "Підказувати whisper терміни з контексту (PuLP, ResNet...)")
         self.vocab.toggled.connect(lambda on: setattr(self.asr, "use_vocab", on))
         self.top = self._check("поверх", "on_top")
         self.top.toggled.connect(self._set_on_top)
-        clr = QPushButton("Очистити (⌘L)"); clr.clicked.connect(self._clear)
-        self.keys_hint = QLabel(); self.keys_hint.setObjectName("muted")
-        for w in (self.vocab, self.top, clr, self.keys_hint):
+        self.level = QLabel("○")
+        smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
+        bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
+        for b, d in ((smaller, -2), (bigger, 2)):
+            b.setFixedWidth(46); b.setStyleSheet("padding: 5px 0px;"); b.clicked.connect(lambda _=False, d=d: self._font_step(d))
+        for keys, d in (("Ctrl+-", -2), ("Ctrl+=", 2), ("Ctrl++", 2)):
+            QShortcut(QKeySequence(keys), self, activated=lambda d=d: self._font_step(d))
+        for w in (self.btn, ans, clr, self.auto, self.early, self.vocab, self.top, smaller, bigger, self.level):
             r3.addWidget(w)
-        r3.addStretch(1)
-        sv.addLayout(r3)
-        self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True); self.ctx_label.setObjectName("muted")
-        sv.addWidget(self.ctx_label)
-        v.addWidget(self.settings_box)
-        self.gear.toggled.connect(lambda on: (self.settings_box.setVisible(on), self._set("show_settings", on)))
-        self.gear.setChecked(bool(self.s.get("show_settings", False)))
-        self.settings_box.setVisible(self.gear.isChecked())
+        v.addLayout(r3)
+
+        r4 = QHBoxLayout(); r4.setSpacing(6)
+        snap = QPushButton("📷 Знімок"); snap.clicked.connect(self._snap)
+        snap.setToolTip("Знімок вікна, з яким ти працюєш: відповідь врахує, що на екрані")
+        self.rec_btn = QPushButton("⏺ Запис"); self.rec_btn.clicked.connect(self._toggle_record)
+        self.rec_btn.setToolTip("Знімати вікно, поки гортаєш (до 20 с); повторне натискання зупиняє і відповідає")
+        area = QPushButton("▭ Область"); area.clicked.connect(self._pick_area)
+        area.setToolTip("Обвести частину екрана: знімок і запис братимуть лише її (дешевше й точніше)")
+        self.keys_hint = QLabel(); self.keys_hint.setObjectName("muted")
+        for w in (snap, self.rec_btn, area, self.keys_hint):
+            r4.addWidget(w)
+        r4.addStretch(1)
+        v.addLayout(r4)
 
         self.transcript = QTextEdit(readOnly=True)
-        self.transcript.setMaximumHeight(64)
+        self.transcript.setMaximumHeight(80)
         self.transcript.setFont(QFont("Menlo", 11))
-        self.transcript.setPlaceholderText("Тут з'являється почуте")
         self.partial = QLabel()
         self.partial.setStyleSheet("color:#888")
         self.partial.setWordWrap(True)
         self.partial.hide()
-        v.addWidget(self.transcript); v.addWidget(self.partial)
+        v.addWidget(_section("ЧУЮ")); v.addWidget(self.transcript); v.addWidget(self.partial)
 
         self.input = QLineEdit()
         self.input.setPlaceholderText("Допиши питання чи уточнення і натисни Enter (порожній Enter = відповісти на почуте)")
@@ -400,22 +387,28 @@ class Window(QWidget):
 
         self.answer = QTextEdit(readOnly=True)
         self.answer.setObjectName("answer")
-        self.answer.setPlaceholderText("Тут буде відповідь: читай уголос, прочитане сіріє")
         self.history = QTextEdit(readOnly=True)
         self.history.setFont(QFont("Helvetica Neue", 13))
-        self.history.setPlaceholderText("Попередні відповіді, найновіші зверху")
+        self.history.setPlaceholderText("Тут будуть попередні відповіді, найновіші зверху")
+        top, bottom = QWidget(), QWidget()
+        tl, bl = QVBoxLayout(top), QVBoxLayout(bottom)
+        for l in (tl, bl):
+            l.setContentsMargins(0, 0, 0, 0); l.setSpacing(2)
+        tl.addWidget(_section("ВІДПОВІДЬ ЗАРАЗ  ·  прочитане сіріє")); tl.addWidget(self.answer)
+        bl.addWidget(_section("ПОПЕРЕДНІ")); bl.addWidget(self.history)
         split = QSplitter(Qt.Orientation.Vertical)
-        split.addWidget(self.answer); split.addWidget(self.history)
-        split.setSizes([520, 140])
+        split.addWidget(top); split.addWidget(bottom)
+        split.setSizes([400, 200])
         v.addWidget(split, 1)
         self._font_step(0)
 
-        foot = QHBoxLayout()
-        self.status = QLabel("завантажую розпізнавання...")
+        self.ctx_label = QLabel(); self.ctx_label.setWordWrap(True)
         self.limit_label = QLabel("")
-        for w in (self.status, self.limit_label):
+        self.status = QLabel("завантажую розпізнавання...")
+        for w in (self.ctx_label, self.limit_label, self.status):
             w.setObjectName("muted")
-        foot.addWidget(self.status, 1); foot.addWidget(self.limit_label)
+        v.addWidget(self.ctx_label)
+        foot = QHBoxLayout(); foot.addWidget(self.status, 1); foot.addWidget(self.limit_label)
         v.addLayout(foot)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._send_input)
@@ -477,7 +470,7 @@ class Window(QWidget):
     def _toggle_record(self):
         if self.recorder is not None:
             rec, self.recorder = self.recorder, None
-            self.rec_btn.setText("⏺"); self.rec_btn.setObjectName("icon"); self._repolish(self.rec_btn)
+            self.rec_btn.setText("⏺ Запис"); self.rec_btn.setObjectName(""); self._repolish(self.rec_btn)
             self.status.setText("📷 обробляю кадри...")
             self.shooting = True
             q = self._heard_question()
@@ -494,7 +487,7 @@ class Window(QWidget):
             self.status.setText("не знайшов вікна для запису")
             return
         self.recorder = screen.Recorder(target, self.bus.rec_progress.emit)
-        self.rec_btn.setText("⏹"); self.rec_btn.setObjectName("recording"); self._repolish(self.rec_btn)
+        self.rec_btn.setText("⏹ Стоп"); self.rec_btn.setObjectName("primary"); self._repolish(self.rec_btn)
         self.recorder.start()
         QTimer.singleShot(int(screen.RECORD_SEC * 1000) + 300,
                           lambda r=self.recorder: self._toggle_record() if self.recorder is r else None)
@@ -629,8 +622,7 @@ class Window(QWidget):
                                    + (f" · словник: {len(self.asr.terms)} термінів" if self.asr.terms else ""))
         else:
             self.ctx_label.setText("Контекст не вибрано: відповіді лише з загальних знань (кнопка «Контексти…»)")
-            self.status.setText("контекст не вибрано: ⚙ → Контексти…")
-        self.gear.setToolTip("Налаштування · " + self.ctx_label.text())
+
         self.answerer.configure(model=self.s["model"], effort=self.s["quality"],
                                 system=build_system(text, self.s.get("situation", "general")))
 
