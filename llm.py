@@ -75,6 +75,13 @@ def build_system(context: str, situation: str) -> str:
     return s
 
 
+NO_QUESTION_SCREEN = (
+    "(питання ще не прозвучало, користувач лише показав екран) Якщо на екрані невелика задача чи питання, "
+    "які можна розв'язати в голові, дай відповідь і 2-3 короткі кроки. Якщо задача велика (таблиця, багато "
+    "обчислень) чи задачі немає, одне-два речення: що це і що треба зробити. До 60 слів. Повне питання прийде "
+    "пізніше, тоді відповідай на нього з урахуванням цього екрана.")
+
+
 def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
                  screen_text: str = "", n_images: int = 0, cautious: bool = False) -> str:
     parts = []
@@ -220,7 +227,8 @@ class CliAnswerer:
         req = {"gen": self.gen, "screen": bool(screen), "screen_obj": screen, "images": images,
                "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
                                       n_images=len(images or []), cautious=self.model == "haiku"),
-               "label": " / ".join(x for x in (latest, extra) if x) + (" …" if partial else "")
+               "label": ("📷 екран без питання" if latest == NO_QUESTION_SCREEN else
+                         " / ".join(x for x in (latest, extra) if x) + (" …" if partial else ""))
                         + (f"  ·  {screen.label()}" if screen else ""),
                "skip": _SkipFilter(), "text": ""}
         with self.wlock:

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import html
+import re
 import subprocess
 import threading
 import time
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 import config
+import llm
 import context as ctx
 import reading
 import screen
@@ -701,12 +703,14 @@ class Window(QWidget):
             if self.pending:
                 latest = " ".join(self.pending)
                 self.pending.clear()
+                if self.shot is not None and not _is_question(latest):
+                    latest = llm.NO_QUESTION_SCREEN  # "я щас подумала" це не питання до екрана
             elif force and self.lines and not extra and (self.shot is None or time.time() - self.last_line_t < 30):
                 latest = self.lines[-1]
             elif extra:
                 latest = ""
             elif self.shot is not None:
-                latest = NO_QUESTION_SCREEN
+                latest = llm.NO_QUESTION_SCREEN
             else:
                 return
             history = "\n".join(self.lines[-20:])
@@ -787,11 +791,13 @@ class Window(QWidget):
             super().closeEvent(e)
 
 
-NO_QUESTION_SCREEN = (
-    "(питання ще не прозвучало, користувач лише показав екран) Якщо на екрані задача, завдання, тестове питання "
-    "чи код з помилкою, розв'яжи це: відповідь і 2-4 короткі кроки, як я пояснив би вголос. Якщо задачі немає, "
-    "одне-два речення: що це і головний висновок, без переліку деталей. Повне питання прийде пізніше, "
-    "тоді відповідай на нього з урахуванням цього екрана.")
+_QWORDS = re.compile(r"\b(що|шо|як|яка|який|які|чому|навіщо|де|коли|скільки|чи|поясн\w*|розкаж\w*|скаж\w*|"
+                     r"назв\w*|покаж\w*|бачите|дивіться|ось|цей|ця|це|ці|what|how|why|which|where|explain|tell|show)\b",
+                     re.IGNORECASE)
+
+
+def _is_question(text: str) -> bool:
+    return "?" in text or bool(_QWORDS.search(text))
 
 
 def _split_translation(text: str) -> tuple[str, str]:

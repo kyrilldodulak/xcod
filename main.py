@@ -5,6 +5,8 @@ import sys
 import config
 
 config.fix_path()
+import os  # noqa: E402
+os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.imageio.warning=false")  # libpng iCCP засмічує лог
 config.load_dotenv()
 
 from PyQt6.QtGui import QIcon  # noqa: E402
