@@ -246,6 +246,7 @@ class Window(QWidget):
         self.bus = Bus()
         self.lines: list[str] = []            # уся почута розмова (без нашого читання)
         self.shooting = False                 # знімок чи кадри запису ще обробляються
+        self.spec_shown = False               # рання здогадка справді показана (не відкинута і не SKIP)
         self.last_line_t = 0.0                # коли почули останню репліку
         self.pending: list[str] = []          # почуте, на що ще не відповідали
         self.lock = threading.Lock()
@@ -429,6 +430,11 @@ class Window(QWidget):
         acts = {1: self._snap, 2: self._toggle_record, 3: self._pick_area}
         ok = all(self.hotkeys.register(i, key, screen.GlobalHotkeys.CTRL | screen.GlobalHotkeys.OPT)
                  for i, key in ((1, 1), (2, 15), (3, 0)))  # S, R, A
+        acts[4] = self._copy_code
+        if self.hotkeys.register(4, 8, screen.GlobalHotkeys.CTRL | screen.GlobalHotkeys.OPT):  # ⌃⌥C: код у буфер
+            self._copy_keys = "⌃⌥C"
+        else:
+            self._copy_keys = "⌘⇧C"
         self.hotkeys.pressed.connect(lambda i: acts.get(i, lambda: None)())
         if not ok:  # запасний варіант: лише коли вікно Xcod активне
             for keys, fn in (("Ctrl+Shift+S", self._snap), ("Ctrl+Shift+R", self._toggle_record),
@@ -480,10 +486,15 @@ class Window(QWidget):
         q = self._heard_question()
 
         def work():
-            img = screen.grab(target)
-            shot = screen.prepare([img], q) if img is not None else None
-            _save_last_shot([img] if img is not None else [], shot)
-            self.bus.shot.emit(shot)
+            shot = None
+            try:
+                img = screen.grab(target)
+                shot = screen.prepare([img], q) if img is not None else None
+                _save_last_shot([img] if img is not None else [], shot)
+            except Exception:  # noqa: BLE001  (без цього shooting лишився б True назавжди)
+                shot = None
+            finally:
+                self.bus.shot.emit(shot)
         threading.Thread(target=work, daemon=True).start()
 
     def _toggle_record(self):
@@ -495,10 +506,15 @@ class Window(QWidget):
             q = self._heard_question()
 
             def work():
-                rec.stop(); rec.join()
-                shot = screen.prepare(rec.frames, q) if rec.frames else None
-                _save_last_shot(rec.frames, shot)
-                self.bus.shot.emit(shot)
+                shot = None
+                try:
+                    rec.stop(); rec.join()
+                    shot = screen.prepare(rec.frames, q) if rec.frames else None
+                    _save_last_shot(rec.frames, shot)
+                except Exception:  # noqa: BLE001
+                    shot = None
+                finally:
+                    self.bus.shot.emit(shot)
             threading.Thread(target=work, daemon=True).start()
             return
         if not self._screen_ok():
@@ -683,6 +699,10 @@ class Window(QWidget):
         if hit is None:
             return False
         k, upto = hit
+        # фраза з "?" це скоріше уточнення співрозмовника словами з відповіді; читанням вважаємо її, лише якщо
+        # вона просуває читання поточної відповіді вперед (whisper іноді ставить "?" і на прочитаному шматку)
+        if text.rstrip().endswith("?") and not (k == 0 and upto > self.read_upto):
+            return False
         if k == 0 and upto > self.read_upto:
             self.read_upto = upto
             self._render_answer()
@@ -700,12 +720,13 @@ class Window(QWidget):
                      and not _same(text, self.spec_text))
             grew = kind == "partial" and words >= 5 and words - self.spec_words >= 4 and self.spec_count < 3
             if self.auto.isChecked() and self.early.isChecked() and (asked or grew) and not self._capturing():
-                self.spec_text, self.spec_words = text, words
-                self.spec_count += 1
                 with self.lock:
                     prev = " ".join(self.pending)
-                self.status.setText("думаю (питання ще звучить)...")
-                self.answerer.ask((prev + " " + text).strip(), partial=True, history=self._history())
+                if self.answerer.ask((prev + " " + text).strip(), partial=True, history=self._history()):
+                    self.spec_text, self.spec_words = text, words
+                    self.spec_count += 1
+                    self.spec_shown = False  # стане True, коли здогадка справді почне показуватись
+                    self.status.setText("думаю (питання ще звучить)...")
             return
 
         # кінець фрази
@@ -722,7 +743,7 @@ class Window(QWidget):
         self._append_transcript(html.escape(text))
         if not self.auto.isChecked():
             return
-        if spec and _same(spec, text):
+        if spec and self.spec_shown and _same(spec, text):
             # рання відповідь уже була саме на цей текст. У міксі її дав Haiku: остаточну дає Sonnet,
             # якщо ти ще не почав її читати (інакше текст підмінився б під очима)
             if not (getattr(self.answerer, "last_partial_fast", False) and self.read_upto < 2):
@@ -730,7 +751,9 @@ class Window(QWidget):
                     self.pending.clear()
                 return
         if len(text.split()) < 3 and "?" not in text:
-            return  # "так", "угу", "добре": не витрачаємо запит
+            with self.lock:
+                self.pending.clear()  # "так", "угу", "добре": не витрачаємо запит і не чіпляємо до наступного питання
+            return
         if self._capturing():
             self.status.setText("питання почуто: відповім разом з кадрами, коли закінчиш запис")
             return  # питання лишається в pending і піде разом з кадрами
@@ -754,7 +777,8 @@ class Window(QWidget):
                 latest = " ".join(self.pending)
                 self.pending.clear()
                 if self.shot is not None and not _is_question(latest):
-                    latest = llm.NO_QUESTION_SCREEN  # "я щас подумала" це не питання до екрана
+                    # "я щас подумала" це не питання до екрана, але текст не губимо: там може бути номер задачі
+                    latest = f"{llm.NO_QUESTION_SCREEN}\nПочута репліка (можливо, не до екрана): «{latest}»"
             elif force and self.lines and not extra and (self.shot is None or time.time() - self.last_line_t < 30):
                 latest = self.lines[-1]
             elif extra:
@@ -796,6 +820,8 @@ class Window(QWidget):
         sb.setValue(pos)
 
     def _answer_start(self, question: str):
+        if " …" in question:  # почала показуватись рання здогадка
+            self.spec_shown = True
         if self.cur_a.strip():
             self.past.append((self.cur_q, self.cur_a.strip()))
             self._render_history()
@@ -814,7 +840,8 @@ class Window(QWidget):
 
     def _answer_done(self, question: str, answer: str):
         if code_blocks(answer):
-            QTimer.singleShot(50, lambda: self.status.setText(self.status.text() + " · ⌘⇧C скопіювати код"))
+            QTimer.singleShot(50, lambda: self.status.setText(
+                self.status.text() + f" · {getattr(self, '_copy_keys', '⌘⇧C')} скопіювати код"))
         try:
             config.LOG_DIR.mkdir(exist_ok=True)
             f = config.LOG_DIR / f"{dt.date.today().isoformat()}.md"
@@ -848,7 +875,8 @@ class Window(QWidget):
 
 
 _QWORDS = re.compile(r"\b(що|шо|як|яка|який|які|чому|навіщо|де|коли|скільки|чи|поясн\w*|розкаж\w*|скаж\w*|"
-                     r"назв\w*|покаж\w*|бачите|дивіться|ось|цей|ця|це|ці|what|how|why|which|where|explain|tell|show)\b",
+                     r"назв\w*|покаж\w*|бачите|дивіться|ось|цей|ця|це|ці|розв.?яж\w*|зроб\w*|напиш\w*|допиш\w*|"
+                     r"сдела\w*|реши\w*|задач\w*|what|how|why|which|where|explain|tell|show|write|solve|implement)\b",
                      re.IGNORECASE)
 
 
@@ -876,8 +904,11 @@ def _save_last_shot(frames, shot):
 def _split_translation(text: str) -> tuple[str, str]:
     """Англійська співбесіда: "відповідь\n---\nпереклад". Інакше перекладу немає."""
     lines = text.split("\n")
+    in_code = False
     for i, line in enumerate(lines):
-        if line.strip() == "---":
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        if line.strip() == "---" and not in_code:
             return "\n".join(lines[:i]).strip(), "\n".join(lines[i + 1:]).strip()
     return text, ""
 
@@ -894,7 +925,7 @@ def _first_sentence_end(text: str) -> int:
     """Кінець першого речення (головна відповідь). Поки речення ще пишеться, увесь текст. Не заходить у код."""
     fence = text.find("```")
     head = text if fence < 0 else text[:fence]
-    m = _SENT_END.search(head, 12)
+    m = _SENT_END.search(head, 4)
     return m.end() if m else len(head)
 
 
@@ -928,7 +959,8 @@ def _rich(text: str, cut: int = 0, bold_end: int = 0, code_px: int = 15) -> str:
         if m.group(1).strip() and say.strip() and (nl >= 0 or step > 0 or pos > 0):
             step += 1
             out.append(_plain(seg[:max(nl, 0)].rstrip("\n"), cut, bold_end, pos))
-            out.append(_STEP.format(n=step, t=_plain(say.strip(), cut, bold_end, pos + nl + 1)))
+            lead = len(say) - len(say.lstrip())
+            out.append(_STEP.format(n=step, t=_plain(say.strip(), cut, bold_end, pos + nl + 1 + lead)))
         else:
             out.append(_plain(seg, cut, bold_end, pos))
         if m.group(1).strip():

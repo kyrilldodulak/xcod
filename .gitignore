@@ -2,7 +2,7 @@
 __pycache__/
 *.pyc
 .env
-.system_prompt.txt
+.system_prompt*.txt
 settings.json
 settings.tmp
 logs/

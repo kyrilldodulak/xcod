@@ -14,6 +14,7 @@ SYSTEM_BASE = """Ти суфлер у живій усній розмові. Ти
 Знайди останнє питання або завдання до користувача і напиши готову пряму мову, яку він одразу вимовить як свою.
 
 Якою має бути відповідь:
+- Мова відповіді: як у останньої репліки співрозмовника; якщо репліки немає (лише екран чи коротко дописаний текст), українська (на англійській співбесіді англійська).
 - Пряма мова від першої особи ("я зробив", "у моїй роботі"), без звертань до користувача на кшталт "скажи, що".
 - Ніколи не коментуй питання чи розпізнавання ("мається на увазі", "прямо не згадується, тому", "я б відповів так"): якщо слово почуте криво, мовчки відповідай на найімовірніше питання з теми матеріалів.
 - Перше речення відповідає на питання прямо: так чи ні, число, назва, суть. Без підводки.
@@ -124,10 +125,10 @@ def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
     if screen_text:
         parts.append("Текст з екрана користувача (розпізнаний автоматично, можливі помилки в окремих літерах; "
                      "спирайся на нього, якщо питають про те, що показано):\n" + screen_text)
-    if live and latest == NO_QUESTION_SCREEN:
-        latest = ("(питання ще не прозвучало, користувач показав екран із задачею) Розв'яжи одну задачу повністю, "
-                  "до кінця, у форматі лайвкодингу вище. Не описуй екран і не перелічуй інші задачі.")
-        parts.append(latest)
+    if live and latest.startswith(NO_QUESTION_SCREEN):
+        heard = latest[len(NO_QUESTION_SCREEN):].strip()
+        parts.append("(користувач показав екран із задачею) Розв'яжи одну задачу повністю, до кінця, у форматі "
+                     "лайвкодингу вище. Не описуй екран і не перелічуй інші задачі." + (f"\n{heard}" if heard else ""))
         latest = ""
     if latest and partial:
         parts.append("Репліка з мікрофона, людина ЩЕ ГОВОРИТЬ, кінець може бути недоговорений:\n"
@@ -143,6 +144,9 @@ def build_prompt(latest: str, extra: str, force: bool, partial: bool = False,
                      + "Якщо ще незрозуміло, відповідай SKIP.")
     elif latest:
         parts.append(f"Нова репліка з мікрофона:\n{latest}")
+        if live:
+            parts.append("Мікрофон чує й мене самого: якщо це схоже на моє власне пояснення коду (я кажу, що роблю), "
+                         "а не на питання чи прохання співрозмовника, відповідай SKIP.")
     if extra:
         parts.append(f"Користувач сам дописав (це точно, на відміну від розпізнаного мікрофона, спирайся на це):\n{extra}")
     if force or extra:
@@ -185,6 +189,9 @@ class _SkipFilter:
         return self.buf
 
 
+MAX_TURNS = 30  # запитів в одній сесії CLI, далі нова сесія
+
+
 class CliAnswerer:
     """Claude Code CLI у режимі stream-json на підписці. Процес живе постійно (без витрат на запуск,
     кеш промпту гарячий). Нове питання перериває стару відповідь (control_request interrupt)."""
@@ -201,6 +208,9 @@ class CliAnswerer:
         self.inflight: collections.deque = collections.deque()
         self.next = None
         self.cost, self.n_req = 0.0, 0
+        self.interrupting = False  # interrupt уже надіслано, чекаємо result перерваної відповіді
+        self.turns = 0             # запитів у поточній сесії CLI
+        self.fresh = True          # нова сесія: першому запиту додаємо останні репліки розмови
 
     def configure(self, model=None, effort=None, system=None):
         changed = False
@@ -225,7 +235,8 @@ class CliAnswerer:
                 pass
         self.inflight.clear()
         self.next = None
-        sp = ROOT / ".system_prompt.txt"
+        self.interrupting, self.turns, self.fresh = False, 0, True
+        sp = ROOT / f".system_prompt_{self.model}.txt"  # свій файл у кожного процесу (у міксі їх два)
         sp.write_text(self.system)
         claude = which("claude")
         if not claude:
@@ -246,26 +257,48 @@ class CliAnswerer:
 
     def _send_locked(self, req):
         req["t0"] = time.time()
+        prompt = build_prompt(req["latest"], req["extra"], req["force"], req["partial"], req["screen_text"],
+                              n_images=len(req["images"] or []), cautious=self.model == "haiku", live=req["live"])
+        if self.fresh and req["history"]:
+            prompt = f"Попередня розмова (для контексту, на неї не відповідай):\n{req['history']}\n\n{prompt}"
+        self.fresh = False
+        self.turns += 1
         self.inflight.append(req)
-        self._write({"type": "user", "message": {"role": "user", "content": make_content(req["prompt"], req.get("images"))}})
+        self._write({"type": "user", "message": {"role": "user", "content": make_content(prompt, req.get("images"))}})
+
+    def _trim(self):
+        """Довга сесія: кожен запит перечитує всю історію (більше ліміту, мова «прилипає»). Коли все тихо,
+        починаємо нову сесію; перший запит у ній отримає останні репліки розмови."""
+        time.sleep(1.0)
+        with self.wlock:
+            if self.turns >= MAX_TURNS and not self.inflight and self.next is None:
+                self._restart_locked()
+
+    @staticmethod
+    def _merge(old, new):
+        """Новий запит замінює той, що чекав у черзі; почуту репліку зі старого не губимо."""
+        if (old is not None and not old["partial"] and not new["partial"] and old["latest"]
+                and not old["latest"].startswith(NO_QUESTION_SCREEN) and old["latest"] not in new["latest"]):
+            new["latest"] = (old["latest"] + "\n" + new["latest"]).strip()
+            new["label"] = old["label"].split("  ·  ")[0] + " / " + new["label"]
+        return new
 
     def ask(self, latest: str, force: bool = False, extra: str = "", partial: bool = False, history: str = "",
-            screen=None):
+            screen=None) -> bool:
+        """True, якщо запит надіслано чи поставлено в чергу (False: відкинуто, відповіді не буде)."""
         with self.wlock:
-            # запит з екраном не перебиваємо ранніми здогадками: інакше кадри доведеться слати ще раз
+            # відповідь з екраном чи з кодом не перебиваємо ранніми здогадками
             if partial and any(r.get("screen") or r.get("live") for r in self.inflight):
-                return
+                return False
             if partial and self.next is not None and self.next.get("screen"):
-                return
+                return False
             if screen is None and self.next is not None and self.next.get("screen"):
                 screen = self.next["screen_obj"]  # запит з екраном ще в черзі: новий запит забирає кадри собі
         self.seq += 1
-        images = screen.images if screen else None
-        req = {"gen": self.seq, "screen": bool(screen), "live": LIVE_MARK in self.system, "screen_obj": screen, "images": images,
-               "prompt": build_prompt(latest, extra, force, partial, screen.text if screen else "",
-                                      n_images=len(images or []), cautious=self.model == "haiku",
-                                      live=LIVE_MARK in self.system),
-               "label": ("📷 екран без питання" if latest == NO_QUESTION_SCREEN else
+        req = {"gen": self.seq, "screen": bool(screen), "live": LIVE_MARK in self.system, "screen_obj": screen,
+               "images": screen.images if screen else None, "screen_text": screen.text if screen else "",
+               "latest": latest, "extra": extra, "force": force, "partial": partial, "history": history,
+               "label": ("📷 екран без питання" if latest.startswith(NO_QUESTION_SCREEN) else
                          " / ".join(x for x in (latest, extra) if x) + (" …" if partial else ""))
                         + (f"  ·  {screen.label()}" if screen else ""),
                "skip": _SkipFilter(), "text": ""}
@@ -274,21 +307,25 @@ class CliAnswerer:
                 if self.proc is None or self.proc.poll() is not None:
                     self._restart_locked()
                 if self.proc is None:
-                    return
-                if self.inflight and not force and (self.inflight[0].get("screen") or self.inflight[0].get("live")):
-                    self.next = req  # відповідь з кодом чи екраном дописується до кінця, репліка почекає
-                    return
+                    return False
+                protected = bool(self.inflight) and (self.inflight[0].get("screen") or self.inflight[0].get("live"))
+                if protected and not force:
+                    self.next = self._merge(self.next, req)  # відповідь з кодом чи екраном дописується до кінця
+                    return True
                 self.gen = req["gen"]
                 if self.inflight:
-                    if self.next is None:
+                    if not self.interrupting:
                         self._write({"type": "control_request", "request_id": f"int{self.gen}",
                                      "request": {"subtype": "interrupt"}})
-                    self.next = req
+                        self.interrupting = True
+                    self.next = self._merge(self.next, req)
                 else:
                     self._send_locked(req)
+                return True
             except (BrokenPipeError, OSError, ValueError, AttributeError):
                 self.ev.status("claude CLI впав, перезапускаю...")
                 self._restart_locked()
+                return False
 
     def cancel(self):
         """Відкинути поточну відповідь (її замінить відповідь іншої моделі)."""
@@ -341,6 +378,7 @@ class CliAnswerer:
                     if proc is not self.proc:
                         return
                     r = self.inflight.popleft() if self.inflight else None
+                    self.interrupting = False
                     show = bool(r) and r["gen"] == self.gen
                     if self.next is not None:
                         nxt, self.next = self.next, None
@@ -357,8 +395,10 @@ class CliAnswerer:
                         self.ev.answer_done(r["label"], r["text"])
                     else:
                         self.ev.status("не питання, пропускаю")
+                if self.turns >= MAX_TURNS:
+                    threading.Thread(target=self._trim, daemon=True).start()
                 continue
-            if ty != "stream_event" or not self.inflight:
+            if ty != "stream_event" or not self.inflight or proc is not self.proc:
                 continue
             d = e["event"].get("delta", {})
             if d.get("type") != "text_delta":
@@ -412,7 +452,7 @@ class Router:
         if self.mode == "mix" and self.fast is not None:
             if partial:
                 if self.main.busy_with_screen():
-                    return  # відповідь з екраном не перебиваємо здогадкою
+                    return False  # відповідь з екраном чи кодом не перебиваємо здогадкою
                 self.main.cancel()
                 self.last_partial_fast = True
                 return self.fast.ask(latest, force, extra, True, history)
@@ -454,6 +494,7 @@ class ApiAnswerer:
         self.gen += 1
         threading.Thread(target=self._run, args=(self.gen, latest, force, extra, partial, history, screen),
                          daemon=True).start()
+        return True
 
     def _run(self, gen, latest, force, extra, partial, history, screen=None):
         model_id = CLI_MODELS[model_for(self.model, partial)][1]

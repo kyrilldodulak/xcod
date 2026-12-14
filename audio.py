@@ -87,8 +87,9 @@ class Segmenter:
         if self.running:
             return
         self.running = True
-        threading.Thread(target=self._vad_loop, daemon=True).start()
-        threading.Thread(target=self._asr_loop, daemon=True).start()
+        self.run_id = getattr(self, "run_id", 0) + 1  # старі потоки (швидке стоп-старт) побачать інший id і вийдуть
+        threading.Thread(target=self._vad_loop, args=(self.run_id,), daemon=True).start()
+        threading.Thread(target=self._asr_loop, args=(self.run_id,), daemon=True).start()
 
     def stop(self):
         self.running = False
@@ -110,12 +111,12 @@ class Segmenter:
         with self.jobs_cv:
             return not self.busy and not self.jobs
 
-    def _asr_loop(self):
-        while self.running:
+    def _asr_loop(self, rid: int = 0):
+        while self.running and rid == self.run_id:
             with self.jobs_cv:
-                while self.running and not self.jobs:
+                while self.running and rid == self.run_id and not self.jobs:
                     self.jobs_cv.wait(0.5)
-                if not self.running:
+                if not self.running or rid != self.run_id:
                     return
                 kind, audio = self.jobs.pop(0)
                 self.busy = True
@@ -130,13 +131,13 @@ class Segmenter:
                 with self.jobs_cv:
                     self.busy = False
 
-    def _vad_loop(self):
+    def _vad_loop(self, rid: int = 0):
         bps = SR / BLOCK
         pre: list[np.ndarray] = []
         speech: list[np.ndarray] = []
         in_speech, silent, loud_run, last_partial, pause_done = False, 0, 0, 0.0, False
         buf = np.zeros(0, dtype=np.float32)
-        while self.running:
+        while self.running and rid == self.run_id:
             try:
                 chunk = self.q.get(timeout=0.2)
             except queue.Empty:
