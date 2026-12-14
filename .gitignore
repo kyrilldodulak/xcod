@@ -8,6 +8,6 @@ settings.tmp
 logs/
 build/
 .DS_Store
-# контексти особисті (і чужі) — у репо лише пояснення
+# контексти особисті (і чужі), у репо лише пояснення
 context/*
 !context/README.md

@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 
 def _macos_name():
-    """Щоб у меню macOS було "Xcod", а не "Python" (процес — python з venv)."""
+    """Щоб у меню macOS було "Xcod", а не "Python" (процес це python з venv)."""
     try:
         from Foundation import NSBundle
         info = NSBundle.mainBundle().infoDictionary()

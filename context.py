@@ -109,7 +109,21 @@ _TOKEN = re.compile(r"(?<![\w\\+-])[A-Za-z][A-Za-z0-9+#.-]{1,24}(?![\w+-])")  # 
 _CYR = re.compile(r"[а-яіїєґА-ЯІЇЄҐ]")
 
 
-def extract_terms(text: str, limit: int = 45) -> list[str]:
+_VOCAB_LINE = re.compile(r"^\s*(?:[-*>]\s*)?\**Словник\**\s*:\s*(.+)$", re.M | re.I)
+
+
+def manual_terms(text: str) -> list[str]:
+    """Терміни, вписані вручну рядком "Словник: PuLP, HiGHS, ..." у будь-якому файлі контексту."""
+    out: list[str] = []
+    for m in _VOCAB_LINE.finditer(text):
+        for t in re.split(r"[,;]", m.group(1)):
+            t = t.strip().strip("`*.").strip()
+            if t and len(t) <= 40 and t not in out:
+                out.append(t)
+    return out
+
+
+def _auto_terms(text: str, limit: int = 45) -> list[str]:
     """Терміни латиницею, які whisper без підказки пише кирилицею (PuLP, HiGHS, BatchNorm...).
     Рахуємо лише в рядках з кирилицею: це проза, якою про них говорять; код і логи відсіюються."""
     counts: Counter = Counter()
@@ -126,8 +140,21 @@ def extract_terms(text: str, limit: int = 45) -> list[str]:
             allcaps = len(letters) >= 2 and all(c.isupper() for c in letters)
             if digits and len(t) < 3:
                 continue  # A1, x2, F1
+            if len(letters) < 2 or (len(t) <= 3 and t[0].islower()):
+                continue  # уламки формул: k-1, rN, dN
             if mixed or allcaps or (digits and letters):
-                counts[t] += 2  # PuLP, HiGHS, MTZ, INT8 — головна ціль словника
+                counts[t] += 2  # PuLP, HiGHS, MTZ, INT8: головна ціль словника
             elif t[0].isupper():
                 counts[t] += 1  # Python, Docker: слабша вага
     return [t for t, c in counts.most_common() if c >= 3][:limit]
+
+
+def extract_terms(text: str, limit: int = 45) -> list[str]:
+    """Спершу ручний словник, далі автоматично знайдені терміни, разом не більше limit."""
+    terms = manual_terms(text)
+    for t in _auto_terms(text, limit):
+        if len(terms) >= limit:
+            break
+        if t not in terms:
+            terms.append(t)
+    return terms[:limit]
