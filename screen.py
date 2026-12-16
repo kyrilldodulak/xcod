@@ -311,6 +311,7 @@ class AreaPicker(QWidget):
             nsw = objc.objc_object(c_void_p=int(self.winId())).window()
             nsw.setLevel_(1000)
             nsw.setCollectionBehavior_((1 << 0) | (1 << 8))  # CanJoinAllSpaces | FullScreenAuxiliary
+            nsw.setHidesOnDeactivate_(False)  # Qt.Tool це NSPanel: інакше ховається, поки активний Zoom
         except Exception:
             pass
         self.raise_()

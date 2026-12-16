@@ -2,6 +2,7 @@
 
 import datetime as dt
 import html
+import os
 import re
 import subprocess
 import threading
@@ -15,15 +16,16 @@ from PyQt6.QtWidgets import (
     QPushButton, QSplitter, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+import cleanup
 import config
 import llm
 import context as ctx
-import macos_overlay
 import reading
 import screen
 from asr import LANGUAGES, WHISPER_MODELS, Whisper
 from audio import MicSource, Segmenter, input_devices
 from llm import MODES, SITUATIONS, ApiAnswerer, Events, Router, build_system
+from window_state import WindowController
 
 BIG_CONTEXT = 150_000  # токенів: більше вже помітно повільніше і їсть ліміт
 
@@ -37,6 +39,7 @@ QPushButton:hover { background: #ececf0; }
 QPushButton#primary { background: #0a84ff; color: white; border: none; font-weight: 600; padding: 6px 16px; }
 QPushButton#primary:hover { background: #0070e0; }
 QPushButton#primary[listening="true"] { background: #ff453a; }
+QPushButton:disabled, QPushButton#primary:disabled { background: #e5e5ea; color: #a1a1a6; border: none; }
 QLabel#section { color: #6e6e73; font-size: 11px; font-weight: 600; margin-top: 1px; }
 QLabel#muted { color: #6e6e73; font-size: 12px; }
 QPushButton#icon { padding: 5px 0px; min-width: 34px; max-width: 34px; }
@@ -51,22 +54,21 @@ class Bus(QObject):
     event = pyqtSignal(str, str, str)   # джерело, partial/final, текст
     level = pyqtSignal(str, float)
     status = pyqtSignal(str)
+    shot = pyqtSignal(int, object)       # покоління сесії, screen.Shot
+    rec_progress = pyqtSignal(float, int)
+
+
+class AnswerBus(QObject):
+    """Окремий на кожен бекенд: відключили, і запізнілі відповіді старої сесії вже нікуди не потраплять."""
+    status = pyqtSignal(str)
     answer_start = pyqtSignal(str)
     answer_delta = pyqtSignal(str)
     answer_done = pyqtSignal(str, str)
     limits = pyqtSignal(dict)
-    shot = pyqtSignal(object)            # screen.Shot, готовий для моделі
-    rec_progress = pyqtSignal(float, int)
 
 
 # ---------------------------------------------------------------- вибір контекстів
 class ContextDialog(QDialog):
-    def showEvent(self, e):
-        super().showEvent(e)
-        # діалог теж поверх, інакше відкривається на іншому робочому столі чи під чужим повним екраном
-        QTimer.singleShot(0, lambda: self.isVisible() and macos_overlay.apply(
-            self, bool(self.settings.get("on_top")), policy=False))
-
     def __init__(self, parent, settings: dict):
         super().__init__(parent)
         self.setWindowTitle("Xcod · контексти")
@@ -152,7 +154,10 @@ class ContextDialog(QDialog):
         self.total.setText(f"Вибрано файлів: {files}, ≈ {tok:,} токенів на кожен запит (з кешу){warn}".replace(",", " "))
 
     def _add(self):
-        d = QFileDialog.getExistingDirectory(self, "Папка з контекстом", str(Path.home()))
+        opts = QFileDialog.Option.ShowDirsOnly
+        if self.settings.get("on_top"):  # системна панель не стає «поверх» і губиться за вікном
+            opts |= QFileDialog.Option.DontUseNativeDialog
+        d = QFileDialog.getExistingDirectory(self, "Папка з контекстом", str(Path.home()), opts)
         if not d:
             return
         d = config.norm_path(d)
@@ -269,28 +274,76 @@ class Window(QWidget):
         self.asr.key = self.s["whisper"] if self.s["whisper"] in WHISPER_MODELS else "turbo"
         self.asr.language = self.s["language"]
         self.asr.use_vocab = self.s["vocab"]
-        ev = Events(self.bus.answer_start.emit, self.bus.answer_delta.emit, self.bus.answer_done.emit,
-                    self.bus.status.emit, self.bus.limits.emit)
-        import os
-        self.answerer = ApiAnswerer(ev) if os.environ.get("ANTHROPIC_API_KEY") else Router(ev)
+        self.epoch = 0                         # росте при очищенні даних: відсікає запізнілі знімки
+        self._picker = None
+        self.answerer, self.answer_bus = None, None
+        self._old_buses = []                   # не знищувати: потік старого бекенда ще може в них писати
         self.seg = Segmenter("mic", self.asr, self.bus.event.emit, self.bus.level.emit, self.bus.status.emit)
         self.seg.partials = self.s["early"]
         self.mic = MicSource(self.seg)
         self.listening = False
 
         self._build()
+        self._make_answerer()
         self.bus.event.connect(self._on_event)
         self.bus.level.connect(lambda _src, p: self.level.setText("●" if p > 0.5 else "○"))
         self.bus.status.connect(self.status.setText)
-        self.bus.answer_start.connect(self._answer_start)
-        self.bus.answer_delta.connect(self._answer_delta)
-        self.bus.answer_done.connect(self._answer_done)
-        self.bus.limits.connect(self._show_limits)
         self.bus.shot.connect(self._shot_ready)
         self.bus.rec_progress.connect(lambda sec, n: self.status.setText(
             f"⏺ запис {sec:.0f} с · {n} кадр(ів) · ⌃⌥R або «Стоп», щоб відповісти"))
+        self.windows = WindowController(self, lambda: self.top.isChecked(), lambda: self.hide_capture.isChecked())
+        self.windows.restore(self.s.get("geometry"))
         self._apply_context()
         threading.Thread(target=self._warmup, daemon=True).start()
+
+    def _make_answerer(self):
+        if self.answerer is not None:
+            old = self.answer_bus
+            for sig in (old.status, old.answer_start, old.answer_delta, old.answer_done, old.limits):
+                sig.disconnect()
+            self._old_buses.append(old)
+            self.answerer.close()
+        b = self.answer_bus = AnswerBus()
+        b.status.connect(self.status.setText)
+        b.answer_start.connect(self._answer_start)
+        b.answer_delta.connect(self._answer_delta)
+        b.answer_done.connect(self._answer_done)
+        b.limits.connect(self._show_limits)
+        ev = Events(b.answer_start.emit, b.answer_delta.emit, b.answer_done.emit, b.status.emit, b.limits.emit)
+        self.answerer = ApiAnswerer(ev) if os.environ.get("ANTHROPIC_API_KEY") else Router(ev)
+
+    # ---------- очищення даних (окрема дія)
+    def wipe_data(self, daily_logs: bool = False) -> int:
+        """Розмова, черга запитів, кадри, тимчасові файли; журнали лише на прохання. Слухання не зупиняє."""
+        self.epoch += 1
+        if self.recorder is not None:
+            self.recorder.stop()
+            self.recorder = None
+            self.rec_btn.setText("⏺ Запис"); self.rec_btn.setObjectName(""); self._repolish(self.rec_btn)
+        self.shot, self.shooting = None, False
+        with self.lock:
+            self.lines.clear(); self.pending.clear()
+        self.past.clear()
+        self.cur_q, self.cur_a, self.read_upto = "", "", -1
+        self.spec_text, self.spec_words, self.spec_count, self.spec_shown = "", 0, 0, False
+        self.last_line_t = 0.0
+        self.transcript.clear(); self.answer.clear(); self.history.clear(); self.input.clear(); self._set_partial("")
+        n = cleanup.purge(config.ROOT, config.LOG_DIR, daily_logs)
+        self._make_answerer()
+        self._apply_context()
+        self.status.setText(f"очищено, видалено файлів: {n}")
+        return n
+
+    def _ask_wipe(self):
+        box = QMessageBox(QMessageBox.Icon.Warning, "Xcod",
+                          "Стерти розмову, чергу запитів, кадри екрана й тимчасові файли?\n"
+                          "Це не відновити.", parent=self)
+        keep = box.addButton("Стерти, журнали лишити", QMessageBox.ButtonRole.AcceptRole)
+        everything = box.addButton("Стерти разом із журналами", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(box.addButton("Скасувати", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() in (keep, everything):
+            self.wipe_data(box.clickedButton() is everything)
 
     # ---------- побудова інтерфейсу
     def _combo(self, items: dict, current, on_change):
@@ -337,6 +390,10 @@ class Window(QWidget):
         self.gear = QPushButton("⚙"); self.gear.setCheckable(True); self.gear.setObjectName("icon")
         self.gear.setToolTip("Налаштування: контексти, ситуація, модель, мікрофон, мова, whisper")
 
+        self.wipe_btn = QPushButton("Очистити дані…")
+        self.wipe_btn.setToolTip("Стерти розмову, кадри екрана й тимчасові файли (спитає підтвердження)")
+        self.wipe_btn.clicked.connect(self._ask_wipe)
+
         r3 = QHBoxLayout(); r3.setSpacing(6)
         self.btn = QPushButton("▶ Слухати"); self.btn.setObjectName("primary"); self.btn.clicked.connect(self._toggle)
         ans = QPushButton("Відповісти (⌘↩)"); ans.clicked.connect(self._send_input)
@@ -348,6 +405,9 @@ class Window(QWidget):
         self.vocab.toggled.connect(lambda on: setattr(self.asr, "use_vocab", on))
         self.top = self._check("поверх", "on_top")
         self.top.toggled.connect(self._set_on_top)
+        self.hide_capture = self._check("не в демці", "hide_capture",
+                                        "Вікно видно тобі, але не видно в демонстрації екрана, записі й знімках")
+        self.hide_capture.toggled.connect(lambda _on: self.windows.apply_capture())
         self.level = QLabel("○")
         smaller = QPushButton("A−"); smaller.setToolTip("Менший шрифт відповіді (⌘−)")
         bigger = QPushButton("A+"); bigger.setToolTip("Більший шрифт відповіді (⌘+)")
@@ -367,7 +427,8 @@ class Window(QWidget):
         area = QPushButton("▭ Область"); area.clicked.connect(self._pick_area)
         area.setToolTip("Обвести частину екрана: знімок і запис братимуть лише її (дешевше й точніше)")
         self.keys_hint = QLabel(); self.keys_hint.setObjectName("muted")
-        for w in (snap, self.rec_btn, area, self.keys_hint):
+        self.hide_btn = QPushButton("Сховати"); self.hide_btn.clicked.connect(self._hide_window)
+        for w in (snap, self.rec_btn, area, self.hide_btn, self.keys_hint):
             r4.addWidget(w)
         r4.addStretch(1)
         v.addLayout(r4)
@@ -377,11 +438,11 @@ class Window(QWidget):
         sv = QVBoxLayout(self.settings_box); sv.setContentsMargins(0, 2, 0, 2); sv.setSpacing(4)
         for row_ws in ((self.ctx_btn, self.situation, self.model),
                        (self.device, self.quality, self.lang, self.wmodel),
-                       (self.vocab, self.top)):
+                       (self.vocab, self.top, self.hide_capture, self.wipe_btn)):
             hl = QHBoxLayout(); hl.setSpacing(6)
             for w in row_ws:
                 hl.addWidget(w)
-            if len(row_ws) == 2:
+            if self.wipe_btn in row_ws:
                 hl.addStretch(1)
             sv.addLayout(hl)
         v.addWidget(self.settings_box)
@@ -444,6 +505,13 @@ class Window(QWidget):
             self._copy_keys = "⌃⌥C"
         else:
             self._copy_keys = "⌘⇧C"
+        # ⌃⌥H: сховати / повернути. Без глобальної клавіші сховане вікно нічим повернути, тож кнопка вимкнена
+        if self.hotkeys.register(5, 4, screen.GlobalHotkeys.CTRL | screen.GlobalHotkeys.OPT):
+            acts[5] = lambda: self.windows.toggle_hidden()
+            self.hide_btn.setToolTip("Сховати вікно, програма працює далі; повернути: ⌃⌥H")
+        else:
+            self.hide_btn.setEnabled(False)
+            self.hide_btn.setToolTip("Клавіша ⌃⌥H зайнята іншою програмою")
         self.hotkeys.pressed.connect(lambda i: acts.get(i, lambda: None)())
         if not ok:  # запасний варіант: лише коли вікно Xcod активне
             for keys, fn in (("Ctrl+Shift+S", self._snap), ("Ctrl+Shift+R", self._toggle_record),
@@ -465,9 +533,13 @@ class Window(QWidget):
             return None
         # вікно не перекрите Xcod: знімаємо його ділянку екрана як є (так видно все, що бачиш ти,
         # навіть якщо програма малює сторінку кількома вікнами, як Chrome на повному екрані)
-        if self.isMinimized() or not self.isVisible() or not self.frameGeometry().intersects(t[1]):
+        if self.isMinimized() or not self.isVisible() or self.windows.hidden or not self.frameGeometry().intersects(t[1]):
             return ("rect", t[1])
         return ("window", t[0])
+
+    def _hide_window(self):
+        if not self.windows.hide_window():
+            self.status.setText("Вікно не сховано: спершу вийди з повного екрана")
 
     def _screen_ok(self) -> bool:
         if screen.has_permission():
@@ -493,18 +565,23 @@ class Window(QWidget):
         self.status.setText("📷 знімаю...")
         self.shooting = True
         q = self._heard_question()
+        epoch = self.epoch
 
         def work():
             shot = None
             try:
                 img = screen.grab(target)
                 shot = screen.prepare([img], q) if img is not None else None
-                _save_last_shot([img] if img is not None else [], shot)
+                self._keep_frames(epoch, [img] if img is not None else [], shot)
             except Exception:  # noqa: BLE001  (без цього shooting лишився б True назавжди)
                 shot = None
             finally:
-                self.bus.shot.emit(shot)
+                self.bus.shot.emit(epoch, shot)
         threading.Thread(target=work, daemon=True).start()
+
+    def _keep_frames(self, epoch, frames, shot):
+        if epoch == self.epoch:
+            _save_last_shot(frames, shot)
 
     def _toggle_record(self):
         if self.recorder is not None:
@@ -513,17 +590,18 @@ class Window(QWidget):
             self.status.setText("📷 обробляю кадри...")
             self.shooting = True
             q = self._heard_question()
+            epoch = self.epoch
 
             def work():
                 shot = None
                 try:
                     rec.stop(); rec.join()
                     shot = screen.prepare(rec.frames, q) if rec.frames else None
-                    _save_last_shot(rec.frames, shot)
+                    self._keep_frames(epoch, rec.frames, shot)
                 except Exception:  # noqa: BLE001
                     shot = None
                 finally:
-                    self.bus.shot.emit(shot)
+                    self.bus.shot.emit(epoch, shot)
             threading.Thread(target=work, daemon=True).start()
             return
         if not self._screen_ok():
@@ -545,11 +623,14 @@ class Window(QWidget):
             return
         if not self._screen_ok():
             return
+        if self._picker is not None:
+            return  # друге натискання, поки область ще обводять
         self._picker = screen.AreaPicker()
         self._picker.picked.connect(self._area_picked)
         self._picker.show_over_everything()
 
     def _area_picked(self, rect):
+        self._picker = None
         self.area = rect
         self.status.setText("▭ область вибрана: знімок і запис беруть лише її (⌃⌥A ще раз, щоб скинути)"
                             if rect else "область не вибрана")
@@ -557,7 +638,9 @@ class Window(QWidget):
     def _capturing(self) -> bool:
         return self.recorder is not None or self.shooting
 
-    def _shot_ready(self, shot):
+    def _shot_ready(self, epoch, shot):
+        if epoch != self.epoch:
+            return
         self.shooting = False
         if shot is None:
             self.status.setText("знімок не вдався (перевір дозвіл на запис екрана)")
@@ -607,28 +690,19 @@ class Window(QWidget):
             self._render_answer(); self._render_history()
 
     def _set_on_top(self, on):
-        self._apply_level()
+        self.windows.apply()
         self.raise_()
         self.activateWindow()  # зміна типу застосунку (accessory/звичайний) знімає фокус
 
-    def _apply_level(self):
-        """«поверх» через NSWindow, а не прапорець Qt (той перестворює вікно). Увімкнено: на всіх робочих
-        столах і над чужим повним екраном, без іконки в Dock. Вимкнено або Xcod сам на весь екран:
-        звичайне вікно, яке можна розгорнути чи поставити в Split View."""
-        on = self.top.isChecked() and not self.isFullScreen()
-        if not macos_overlay.apply(self, on):  # не macOS або немає pyobjc
-            if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint) != on:
-                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-                self.show()
-
     def showEvent(self, e):
         super().showEvent(e)
-        QTimer.singleShot(0, self._apply_level)
+        if hasattr(self, "windows"):
+            self.windows.schedule()
 
     def changeEvent(self, e):
         super().changeEvent(e)
-        if e.type() == QEvent.Type.WindowStateChange:
-            QTimer.singleShot(0, self._apply_level)
+        if e.type() == QEvent.Type.WindowStateChange and hasattr(self, "windows"):
+            self.windows.schedule()
 
     def _set_whisper(self, key):
         self._set("whisper", key)
@@ -873,10 +947,24 @@ class Window(QWidget):
         self.limit_label.setStyleSheet(f"color:{color}")
         self.limit_label.setText("Ліміт · " + " · ".join(parts))
 
+    def shutdown(self):
+        """Один раз при виході будь-яким шляхом: ⌘Q, закриття вікна, SIGTERM."""
+        if getattr(self, "_down", False):
+            return
+        self._down = True
+        geometry = self.windows.geometry()
+        if geometry:
+            self._set("geometry", geometry)
+        if self.recorder is not None:
+            self.recorder.stop()
+        self.mic.stop()
+        self.answerer.close()
+        self.windows.close()
+        cleanup.remove_temp(config.ROOT)  # logs/last_shot лишається: він для перевірки знімків
+
     def closeEvent(self, e):
         try:
-            self.mic.stop()
-            self.answerer.close()
+            self.shutdown()
         finally:
             super().closeEvent(e)
 

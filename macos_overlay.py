@@ -13,18 +13,53 @@ from ctypes import c_void_p
 logger = logging.getLogger(__name__)
 
 
+def available() -> bool:
+    try:
+        import AppKit  # noqa: F401
+        import objc  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def ns_window(widget):
+    """NSWindow віджета. None, якщо це не macOS, немає pyobjc або вікно ще не створене."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import objc
+
+        native_id = int(widget.winId())
+        if not native_id:
+            return None
+        return objc.objc_object(c_void_p=c_void_p(native_id)).window()
+    except Exception:
+        logger.exception("NSWindow")
+        return None
+
+
+def set_capture_hidden(widget, hidden: bool) -> bool:
+    """Прибирає вікно з демонстрації екрана, запису й знімків; на своєму екрані воно лишається."""
+    window = ns_window(widget)
+    if window is None:
+        return False
+    try:
+        import AppKit as AK
+        window.setSharingType_(AK.NSWindowSharingNone if hidden else AK.NSWindowSharingReadOnly)
+        return True
+    except Exception:
+        logger.exception("sharingType")
+        return False
+
+
 def apply(widget, on: bool, policy: bool = True) -> bool:
     """Вмикає/знімає режим «поверх» на вже створеному NSWindow. False, якщо це не macOS або без pyobjc."""
     if sys.platform != "darwin":
         return False
     try:
         import AppKit as AK
-        import objc
 
-        native_id = int(widget.winId())
-        if not native_id:
-            return False
-        window = objc.objc_object(c_void_p=c_void_p(native_id)).window()
+        window = ns_window(widget)
         if window is None:
             return False
 

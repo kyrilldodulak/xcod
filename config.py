@@ -27,7 +27,9 @@ DEFAULTS = {
     "auto": True,
     "early": True,
     "on_top": True,
+    "hide_capture": True,   # вікна Xcod не потрапляють у демонстрацію екрана й запис
     "device": None,
+    "geometry": None,       # місце й розмір вікна з минулого запуску
 }
 
 

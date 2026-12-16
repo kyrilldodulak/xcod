@@ -50,15 +50,16 @@ def main():
     server.listen(SERVER)
 
     from ui import Window
+    from window_state import install_quit_handlers
+    install_quit_handlers(app)
     w = Window()
+    app.aboutToQuit.connect(w.shutdown)
 
     def raise_window():
         c = server.nextPendingConnection()
         if c:
             c.close()
-        if w.isMinimized():  # showNormal() викинув би вікно з повного екрана
-            w.showNormal()
-        w.raise_(); w.activateWindow()
+        w.windows.show_window()
 
     server.newConnection.connect(raise_window)
     w.show()
