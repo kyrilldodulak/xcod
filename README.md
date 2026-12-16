@@ -66,7 +66,7 @@ uv pip install -p .venv/bin/python -r requirements.txt
 У `.claude/skills/xcod-context/` лежить скіл для Claude Code, який з лаб, звітів, коду чи резюме робить папку контексту під Xcod: картка з ключовими фактами і словником, банк питань з готовими відповідями, пояснення кожного графіка, теорія з формулами словами, хід роботи. Якщо запустити Claude Code у папці репозиторію, скіл підхоплюється сам. Щоб він був доступний з будь-якої папки:
 
 ```bash
-mkdir -p ~/.claude/skills && ln -s "$(pwd)/.claude/skills/xcod-context" ~/.claude/skills/xcod-context
+mkdir -p ~/.claude/skills && ln -sfn "$(pwd)/.claude/skills/xcod-context" ~/.claude/skills/xcod-context
 ```
 
 Далі в Claude Code: «зроби контекст для Xcod з папки ~/лаби/...». Свої терміни для розпізнавання можна вписати в будь-який файл контексту рядком `Словник: PuLP, HiGHS, ...`.
